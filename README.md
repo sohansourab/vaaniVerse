@@ -1,7 +1,6 @@
 
 
-# VāṇiVerse - ![Demo]([https://huggingface.co/spaces/sohansourab/vaaniverse](https://huggingface.co/spaces/sohansourab/vaaniverse))
-
+# VāṇiVerse - ![Demo](https://sohansourab-vaaniverse.hf.space)
 Multilingual (Telugu, Romanized Telugu/Tenglish, English) RAG pipeline with hybrid retrieval, OCR fallback for legacy-font PDFs, and inline source citations.
 
 * **Reads messy PDFs cleanly:** Even if a book is scanned or uses old fonts that turn into gibberish, it converts the pages into clean, readable text automatically.
