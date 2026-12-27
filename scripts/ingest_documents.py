@@ -36,7 +36,7 @@ from core.exceptions import (
     VectorStoreError,
 )
 from ingestion.chunker import chunk_document
-from ingestion.parser import parse_document
+from ingestion.parser import PIPELINE_VERSION, parse_document
 from retrieval.vector_store import VectorStore
 
 logging.basicConfig(
@@ -176,8 +176,9 @@ def ingest_file(
 
     file_hash = _file_sha256(pdf_path)
     for chunk in chunks:
-        chunk.metadata["file_hash"] = file_hash
-        chunk.metadata["source"]    = pdf_path.name
+        chunk.metadata["file_hash"]        = file_hash
+        chunk.metadata["source"]           = pdf_path.name
+        chunk.metadata["pipeline_version"] = PIPELINE_VERSION
 
     # ── Embed + Index ──────────────────────────────────────────────────────────
     try:

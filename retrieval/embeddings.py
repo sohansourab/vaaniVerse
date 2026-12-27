@@ -1,4 +1,5 @@
 import logging
+import os
 from typing import Union
 
 import numpy as np
@@ -15,6 +16,51 @@ from core.exceptions import EmbeddingError
 from ingestion.chunker import TextChunk
 
 logger = logging.getLogger(__name__)
+
+_DEFAULT_EMBED_BATCH_SIZE = 32
+
+
+def _positive_int(value: object) -> int | None:
+    try:
+        parsed = int(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+    return parsed if parsed > 0 else None
+
+
+def _env_batch_size() -> int:
+    """Document-chunk embedding batch size.
+
+    Honours ``EMBED_BATCH_SIZE`` directly and falls back to the existing
+    ``EMBEDDING_BATCH_SIZE`` config value, then 32.
+    """
+    return (
+        _positive_int(os.getenv("EMBED_BATCH_SIZE"))
+        or _positive_int(EMBEDDING_BATCH_SIZE)
+        or _DEFAULT_EMBED_BATCH_SIZE
+    )
+
+
+# Module-level constant so tests/deployments can override it directly.
+EMBED_BATCH_SIZE: int = _env_batch_size()
+
+
+def _resolve_batch_size(batch_size: int | None) -> int:
+    if batch_size is not None:
+        resolved = _positive_int(batch_size)
+        if resolved is None:
+            raise EmbeddingError(
+                "Embedding batch_size must be a positive integer.",
+                details={"batch_size": batch_size},
+            )
+        return resolved
+    # Re-read the environment at call time when explicitly configured so an
+    # override takes effect without re-importing the module.
+    env_override = _positive_int(os.getenv("EMBED_BATCH_SIZE"))
+    if env_override is not None:
+        return env_override
+    return _positive_int(EMBED_BATCH_SIZE) or _DEFAULT_EMBED_BATCH_SIZE
+
 
 # ── Model singleton ────────────────────────────────────────────────────────────
 _MODEL_CACHE: dict[str, BGEM3FlagModel] = {}
@@ -56,7 +102,7 @@ def get_model() -> BGEM3FlagModel:
 
 def embed_texts(
     texts: list[str],
-    batch_size: int = EMBEDDING_BATCH_SIZE,
+    batch_size: int | None = None,
     show_progress: bool = True,
     return_sparse: bool = False,
 ) -> Union[np.ndarray, tuple[np.ndarray, list[dict]]]:
@@ -65,7 +111,8 @@ def embed_texts(
 
     Args:
         texts:          List of normalized strings to embed.
-        batch_size:     Number of texts per forward pass.
+        batch_size:     Number of texts per forward pass. Defaults to
+                        ``EMBED_BATCH_SIZE`` (32, env-overridable).
         show_progress:  Display tqdm progress bar.
         return_sparse:  If True, also returns sparse lexical weights
                         alongside dense vectors (for hybrid retrieval).
@@ -83,6 +130,7 @@ def embed_texts(
             details={"texts_count": 0},
         )
 
+    batch_size = _resolve_batch_size(batch_size)
     model = get_model()
 
     all_dense:  list[np.ndarray] = []
@@ -145,7 +193,7 @@ def embed_texts(
 
 def embed_chunks(
     chunks: list[TextChunk],
-    batch_size: int = EMBEDDING_BATCH_SIZE,
+    batch_size: int | None = None,
     show_progress: bool = True,
     return_sparse: bool = False,
 ) -> Union[np.ndarray, tuple[np.ndarray, list[dict]]]:
@@ -155,7 +203,8 @@ def embed_chunks(
 
     Args:
         chunks:         Output of ingestion.chunker.chunk_document()
-        batch_size:     Texts per forward pass.
+        batch_size:     Texts per forward pass. Defaults to ``EMBED_BATCH_SIZE``
+                        (32, env-overridable).
         show_progress:  tqdm progress bar.
         return_sparse:  Also return sparse lexical weights.
 

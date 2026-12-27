@@ -115,14 +115,20 @@ def test_known_limitation_stopword_poor_english_is_transliterated():
     assert normalize("hello") == "హెల్లొ"
 
 
-def test_known_limitation_phonetic_spellings_are_not_recoverable():
-    """Ad-hoc spellings are not a consistent scheme, so no rule set fixes them.
+def test_phrase_map_recovers_common_phonetic_spellings():
+    """Phrase entries preserve words the abugida rules would misspell.
 
-    "emiti" is spelled for ఏమిటి and "ante" for అంటే; both render differently.
-    Asserted so that any future change to these outputs is noticed.
+    "emiti" maps to ఏమిటి and "ante" to అంటే, unlike the rule-based
+    transliteration which would yield ఎమితి / అన్తె.
     """
-    assert transliterate_roman_to_telugu("emiti") == "ఎమితి"
-    assert transliterate_roman_to_telugu("ante") == "అన్తె"
+    assert transliterate_roman_to_telugu("emiti") == "ఏమిటి"
+    assert transliterate_roman_to_telugu("ante") == "అంటే"
+    assert normalize("eruka ante emiti?") == "ఎరుక అంటే ఏమిటి?"
+
+
+def test_known_limitation_unmapped_phonetic_spellings_are_not_recoverable():
+    """Ad-hoc spellings outside the phrase map still follow the rules."""
+    assert transliterate_roman_to_telugu("ghadha") == "ఘధ"
 
 
 # ── unicode repair ───────────────────────────────────────────────────────────

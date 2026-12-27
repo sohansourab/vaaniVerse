@@ -73,6 +73,8 @@ _PHRASE_MAP: list[tuple[str, str]] = [
     ("moksha", "మోక్షం"),
     ("brahman", "బ్రహ్మం"),
     ("advaita", "అద్వైత"),
+    ("ante", "అంటే"),
+    ("emiti", "ఏమిటి"),
 ]
 
 # ── Telugu Unicode constants ────────────────────────────────────────────────

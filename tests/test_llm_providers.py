@@ -55,6 +55,8 @@ def test_supported_providers_are_ollama_and_groq():
 
 
 def test_ollama_provider_generate(monkeypatch):
+    monkeypatch.delenv("OLLAMA_KEEP_ALIVE", raising=False)
+    monkeypatch.delenv("OLLAMA_NUM_CTX", raising=False)
     captured: dict = {}
 
     def fake_post(url, json=None, timeout=None, **kwargs):
@@ -70,9 +72,31 @@ def test_ollama_provider_generate(monkeypatch):
     assert out == "hello from ollama"
     assert captured["url"] == "http://localhost:11434/api/chat"
     assert captured["json"]["stream"] is False
+    assert captured["json"]["think"] is False
     assert captured["json"]["model"] == "qwen2.5:3b"
+    assert captured["json"]["keep_alive"] == "30m"
+    assert "keep_alive" not in captured["json"]["options"]
+    assert captured["json"]["options"]["num_ctx"] == 4096
     assert captured["json"]["messages"][0] == {"role": "system", "content": "SYS"}
     assert captured["json"]["messages"][1] == {"role": "user", "content": "who is rama?"}
+
+
+def test_ollama_provider_keep_alive_and_num_ctx_are_configurable(monkeypatch):
+    monkeypatch.setenv("OLLAMA_KEEP_ALIVE", "2h")
+    monkeypatch.setenv("OLLAMA_NUM_CTX", "8192")
+    captured: dict = {}
+
+    def fake_post(url, json=None, timeout=None, **kwargs):
+        captured["json"] = json
+        return _FakeResp({"message": {"content": "ok"}})
+
+    monkeypatch.setattr("reasoning.generator.httpx.post", fake_post)
+
+    OllamaProvider(base_url="http://localhost:11434", model="m").generate("hi")
+
+    assert captured["json"]["keep_alive"] == "2h"
+    assert captured["json"]["options"]["num_ctx"] == 8192
+    assert "keep_alive" not in captured["json"]["options"]
 
 
 def test_ollama_provider_empty_response_raises(monkeypatch):
@@ -123,6 +147,42 @@ def test_groq_provider_generate(monkeypatch):
 
     provider = GroqProvider(api_key="dummy-key", model="qwen/qwen3.8-27b")
     assert provider.generate("hi", system_prompt="S") == "groq answer"
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("\x3cthink\x3ereasoning\x3c/think\x3e final answer", "final answer"),
+        (
+            "\x3cthink\x3ereasoning\x3c/think\x3e "
+            "\x3cthink\x3emore reasoning\x3c/think\x3e final answer",
+            "final answer",
+        ),
+        ("unwrapped reasoning\x3c/think\x3e\nfinal answer", "final answer"),
+        ("plain answer", "plain answer"),
+    ],
+)
+def test_groq_provider_strips_reasoning_tags(monkeypatch, raw, expected):
+    class _Msg:
+        content = raw
+
+    class _Choice:
+        message = _Msg()
+
+    class _Completions:
+        def create(self, **kwargs):
+            return type("_Resp", (), {"choices": [_Choice()]})()
+
+    class _Chat:
+        completions = _Completions()
+
+    class _Client:
+        chat = _Chat()
+
+    monkeypatch.setattr("reasoning.generator.Groq", lambda api_key=None: _Client())
+
+    provider = GroqProvider(api_key="dummy-key", model="qwen/qwen3.8-27b")
+    assert provider.generate("hi") == expected
 
 
 # ── Generator façade ────────────────────────────────────────────────────────────

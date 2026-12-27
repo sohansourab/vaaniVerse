@@ -79,6 +79,38 @@ class OCRResult:
     mean_confidence: float | None = None
 
 
+# ── OCR concurrency configuration ─────────────────────────────────────────────
+# OCR on multi-page scans is CPU/IO heavy. A small bounded pool keeps throughput
+# up without letting a large scanned PDF spawn unbounded threads or hold every
+# rasterised page in memory at once.
+DEFAULT_OCR_WORKERS = 2
+
+
+def _positive_int(value: object) -> int | None:
+    try:
+        parsed = int(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+    return parsed if parsed > 0 else None
+
+
+# Exposed config value (default 2, overridable via env or monkeypatch).
+OCR_WORKERS: int = (
+    _positive_int(os.getenv("OCR_WORKERS")) or DEFAULT_OCR_WORKERS
+)
+
+
+def resolve_ocr_workers() -> int:
+    """Return the bounded OCR worker count, defaulting to 2."""
+    config_override = getattr(config, "OCR_WORKERS", None)
+    if config_override is not None:
+        return _positive_int(config_override) or DEFAULT_OCR_WORKERS
+    env_override = _positive_int(os.getenv("OCR_WORKERS"))
+    if env_override is not None:
+        return env_override
+    return _positive_int(OCR_WORKERS) or DEFAULT_OCR_WORKERS
+
+
 # ── language helpers ───────────────────────────────────────────────────────────
 
 def _split_langs(spec: str) -> list[str]:
