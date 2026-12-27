@@ -648,6 +648,7 @@ _THEME = gr.themes.Base(
 
 _CSS = """
 :root {
+  color-scheme: light;
   --vv-paper: #faf9f6;
   --vv-card: #ffffff;
   --vv-hairline: #e6e3dc;
@@ -667,12 +668,36 @@ html, body, gradio-app {
 }
 
 .gradio-container {
+  color-scheme: light;
   max-width: none !important;
   width: 100% !important;
   margin: 0 !important;
   padding: 0 !important;
   background: transparent !important;
   font-family: "Inter", "Noto Sans Telugu", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif !important;
+}
+
+/* Keep inline code and file previews readable in OS dark mode */
+code,
+.prose code,
+.md code {
+  background: #f0ede6 !important;
+  color: #1f1e1b !important;
+  border: 1px solid #e6e3dc !important;
+  padding: 1px 5px;
+  border-radius: 4px;
+}
+
+.file-preview,
+.file-preview table,
+.file-preview tr,
+.file-preview td,
+.file-preview th,
+.file-preview .filename,
+.file-preview .file-size {
+  background: #f5f3ee !important;
+  color: #1f1e1b !important;
+  border-color: #e6e3dc !important;
 }
 
 footer {
