@@ -1,6 +1,6 @@
 
 
-# VāṇiVerse - ![Demo](https://huggingface.co/spaces/sohansourab/vaaniverse)
+# VāṇiVerse - ![Demo]([https://huggingface.co/spaces/sohansourab/vaaniverse](https://huggingface.co/spaces/sohansourab/vaaniverse))
 
 Multilingual (Telugu, Romanized Telugu/Tenglish, English) RAG pipeline with hybrid retrieval, OCR fallback for legacy-font PDFs, and inline source citations.
 
