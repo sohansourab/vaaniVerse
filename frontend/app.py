@@ -40,45 +40,86 @@ try:  # st.secrets raises when no secrets.toml is configured
 except Exception:
     pass
 
-# ── Design tokens & global style ────────────────────────────────────────────────
-st.markdown("""
+# ── Theme state & palettes ─────────────────────────────────────────────────────
+# The theme lives in session state so the sidebar toggle can repaint the whole
+# page (native widgets + custom CSS) on the next rerun.
+st.session_state.setdefault("theme", "dark")
+
+_THEME_PALETTES: dict[str, dict[str, str]] = {
+    "dark": {
+        "ink":           "#141210",
+        "ink_raised":    "#1E1B16",
+        "ink_line":      "#25211A",
+        "parchment":     "#E8E2D5",
+        "parchment_dim": "#9C9485",
+        "turmeric":      "#D4A338",
+        "copper":        "#B5603C",
+        "banyan":        "#6E8F6B",
+        "hairline":      "#2E2922",
+    },
+    "light": {
+        "ink":           "#F8F5EE",
+        "ink_raised":    "#EFEAE0",
+        "ink_line":      "#E4DDCF",
+        "parchment":     "#231F1A",
+        "parchment_dim": "#6F6659",
+        "turmeric":      "#9A6B11",
+        "copper":        "#A14A2A",
+        "banyan":        "#4E6E4B",
+        "hairline":      "#D9D1C3",
+    },
+}
+
+
+def _theme_css(theme: str) -> str:
+    """Build the global stylesheet for the active theme from CSS variables."""
+    p = _THEME_PALETTES.get(theme, _THEME_PALETTES["dark"])
+    return f"""
 <style>
 @import url('https://fonts.googleapis.com/css2?family=Tiro+Telugu:ital@0;1&family=Work+Sans:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500&display=swap');
 
-:root {
-    --ink:           #14110F;
-    --ink-raised:    #1C1815;
-    --ink-line:      #242019;
-    --parchment:     #EAE2D0;
-    --parchment-dim: #9C9485;
-    --turmeric:      #D9A441;
-    --copper:        #B5603C;
-    --banyan:        #6E8F6B;
-    --hairline:      rgba(234, 226, 208, 0.12);
-}
+:root {{
+    --ink:           {p["ink"]};
+    --ink-raised:    {p["ink_raised"]};
+    --ink-line:      {p["ink_line"]};
+    --parchment:     {p["parchment"]};
+    --parchment-dim: {p["parchment_dim"]};
+    --turmeric:      {p["turmeric"]};
+    --copper:        {p["copper"]};
+    --banyan:        {p["banyan"]};
+    --hairline:      {p["hairline"]};
+}}
 
-html, body, [class*="css"] {
+html, body, [class*="css"] {{
     font-family: 'Work Sans', sans-serif;
-}
+}}
 
-.stApp {
-    background: var(--ink);
+.stApp,
+[data-testid="stAppViewContainer"],
+[data-testid="stMain"],
+[data-testid="stMainBlockContainer"] {{
+    background: var(--ink) !important;
+    color: var(--parchment) !important;
+}}
+[data-testid="stMarkdownContainer"] {{
     color: var(--parchment);
-}
+}}
 
-#MainMenu, footer { visibility: hidden; }
+#MainMenu, footer {{ visibility: hidden; }}
 
 /* ── Sidebar ────────────────────────────────────────────────────────────── */
-[data-testid="stSidebar"] {
-    background: var(--ink-raised);
+[data-testid="stSidebar"],
+[data-testid="stSidebarContent"],
+[data-testid="stSidebarUserContent"] {{
+    background: var(--ink-raised) !important;
     border-right: 1px solid var(--hairline);
-}
-[data-testid="stSidebar"] * {
+}}
+[data-testid="stSidebar"] * {{
     color: var(--parchment);
-}
+}}
 
 /* ── Wordmark & headings ────────────────────────────────────────────────── */
-.vv-wordmark {
+.vv-wordmark {{
     font-family: 'Tiro Telugu', serif;
     font-size: 2rem;
     font-weight: 400;
@@ -86,75 +127,75 @@ html, body, [class*="css"] {
     letter-spacing: 0.01em;
     line-height: 1.15;
     margin: 0;
-}
-.vv-script {
+}}
+.vv-script {{
     font-family: 'Tiro Telugu', serif;
     font-size: 0.95rem;
     color: var(--parchment-dim);
     margin: 2px 0 0 0;
-}
-.vv-eyebrow {
+}}
+.vv-eyebrow {{
     font-size: 0.72rem;
     color: var(--parchment-dim);
     text-transform: uppercase;
     letter-spacing: 0.1em;
     margin: 0 0 6px 0;
-}
-.vv-tagline {
+}}
+.vv-tagline {{
     font-size: 0.92rem;
     color: var(--parchment-dim);
     margin: 4px 0 18px 0;
-}
-.vv-divider {
+}}
+.vv-divider {{
     text-align: center;
     color: var(--turmeric);
     font-size: 1rem;
     opacity: 0.5;
     margin: 16px 0;
     letter-spacing: 0.4em;
-}
+}}
 
 /* ── Ledger (sidebar status block) ─────────────────────────────────────── */
-.vv-ledger {
+.vv-ledger {{
     border: 1px solid var(--hairline);
     border-radius: 4px;
     padding: 2px 14px;
-}
-.vv-ledger-row {
+}}
+.vv-ledger-row {{
     display: flex;
     justify-content: space-between;
     align-items: baseline;
     padding: 8px 0;
     font-size: 0.82rem;
-}
-.vv-ledger-row + .vv-ledger-row {
+}}
+.vv-ledger-row + .vv-ledger-row {{
     border-top: 1px solid var(--hairline);
-}
-.vv-ledger-label {
+}}
+.vv-ledger-label {{
     color: var(--parchment-dim);
     text-transform: uppercase;
     font-size: 0.68rem;
     letter-spacing: 0.06em;
-}
-.vv-ledger-value {
+}}
+.vv-ledger-value {{
     font-family: 'IBM Plex Mono', monospace;
     font-weight: 500;
     font-size: 0.85rem;
-}
-.vv-dot {
+}}
+.vv-dot {{
     display: inline-block;
     width: 6px; height: 6px;
     border-radius: 50%;
     margin-right: 7px;
-}
-.vv-hint {
+}}
+.vv-hint {{
     font-size: 0.78rem;
     color: var(--parchment-dim);
     margin-top: 8px;
-}
+}}
 
 /* ── Chips (script / status labels) ────────────────────────────────────── */
-.vv-chip {
+.vv-chip {{
     display: inline-block;
     font-family: 'IBM Plex Mono', monospace;
     font-size: 0.66rem;
@@ -163,19 +204,27 @@ html, body, [class*="css"] {
     padding: 2px 7px;
     border-radius: 3px;
     border: 1px solid currentColor;
-}
+}}
 
 /* ── Answer metadata & footnote apparatus ──────────────────────────────── */
-.vv-meta {
+.vv-meta {{
     font-family: 'IBM Plex Mono', monospace;
     font-size: 0.72rem;
     color: var(--parchment-dim);
     margin: 10px 0 2px 0;
-}
-.vv-meta b { color: var(--parchment); font-weight: 500; }
+}}
+.vv-meta b {{ color: var(--parchment); font-weight: 500; }}
 
-.vv-footnotes { margin-top: 4px; }
-.vv-footnote {
+.vv-usage {{
+    font-family: 'IBM Plex Mono', monospace;
+    font-size: 0.68rem;
+    color: var(--parchment-dim);
+    opacity: 0.75;
+    margin: 2px 0 6px 0;
+}}
+
+.vv-footnotes {{ margin-top: 4px; }}
+.vv-footnote {{
     display: flex;
     justify-content: space-between;
     align-items: baseline;
@@ -183,26 +232,26 @@ html, body, [class*="css"] {
     padding: 8px 2px;
     border-top: 1px solid var(--hairline);
     font-size: 0.78rem;
-}
-.vv-footnote:first-child { border-top: none; }
-.vv-footnote-ref {
+}}
+.vv-footnote:first-child {{ border-top: none; }}
+.vv-footnote-ref {{
     color: var(--parchment-dim);
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
-}
-.vv-footnote-ref b {
+}}
+.vv-footnote-ref b {{
     color: var(--parchment);
     font-family: 'IBM Plex Mono', monospace;
     font-weight: 500;
-}
-.vv-footnote-score {
+}}
+.vv-footnote-score {{
     font-family: 'IBM Plex Mono', monospace;
     white-space: nowrap;
-}
+}}
 
 /* The cited passage itself: the reader must be able to check the claim. */
-.vv-passage {
+.vv-passage {{
     font-family: 'Tiro Telugu', 'Work Sans', serif;
     font-size: 0.84rem;
     line-height: 1.65;
@@ -211,43 +260,181 @@ html, body, [class*="css"] {
     padding: 2px 0 2px 12px;
     margin: 0 0 10px 2px;
     white-space: pre-wrap;
-}
+}}
 
 /* ── Inputs & controls ──────────────────────────────────────────────────── */
-.stButton button {
+.stButton button {{
     background: transparent;
     border: 1px solid var(--turmeric);
     color: var(--turmeric) !important;
     border-radius: 4px;
     font-weight: 500;
     transition: background 0.15s ease, color 0.15s ease;
-}
-.stButton button:hover {
+}}
+.stButton button:hover {{
     background: var(--turmeric);
     color: var(--ink) !important;
-}
-[data-testid="stFileUploaderDropzone"] {
-    background: var(--ink-line);
-    border: 1px dashed var(--hairline);
-}
-.stTextInput input {
+}}
+[data-testid="stFileUploaderDropzone"] {{
+    background: var(--ink-line) !important;
+    border: 1px dashed var(--hairline) !important;
+}}
+.stTextInput input,
+.stTextInput textarea {{
     background: var(--ink-line) !important;
     color: var(--parchment) !important;
     border: 1px solid var(--hairline) !important;
-}
-[data-baseweb="slider"] div[role="slider"] {
+}}
+[data-baseweb="slider"] div[role="slider"] {{
     background-color: var(--turmeric) !important;
-}
-[data-testid="stExpander"] {
+}}
+
+/* ── Native Streamlit chrome: no white bands, no unreadable labels ──────── */
+[data-testid="stHeader"] {{
+    background: var(--ink) !important;
+    color: var(--parchment) !important;
+    border-bottom: 1px solid transparent;
+}}
+[data-testid="stHeader"] * {{
+    color: var(--parchment-dim) !important;
+}}
+[data-testid="stBottom"],
+[data-testid="stBottom"] > div,
+[data-testid="stBottomBlockContainer"],
+[data-testid="stBottomBlockContainer"] > div {{
+    background: var(--ink) !important;
+    color: var(--parchment) !important;
+}}
+[data-testid="stBottom"] {{
+    border-top: 1px solid var(--hairline);
+}}
+[data-testid="stChatInput"],
+[data-testid="stChatInput"] > div,
+[data-testid="stChatInput"] textarea {{
+    background: var(--ink-raised) !important;
+    color: var(--parchment) !important;
+    border-color: var(--hairline) !important;
+}}
+[data-testid="stChatInput"] textarea::placeholder {{
+    color: var(--parchment-dim) !important;
+    opacity: 0.85;
+}}
+[data-testid="stChatInput"] button {{
+    color: var(--turmeric) !important;
+}}
+[data-testid="stChatMessage"] {{
+    background: transparent !important;
+    color: var(--parchment) !important;
+}}
+
+/* Widget labels (selectbox, slider, radio, toggle, file uploader) */
+[data-testid="stWidgetLabel"] p,
+[data-testid="stWidgetLabel"] label,
+.stSelectbox label,
+.stSlider label,
+.stRadio label,
+.stToggle label,
+.stFileUploader label {{
+    color: var(--parchment) !important;
+    font-weight: 500;
+}}
+[data-testid="stWidgetLabel"] > label > div > p {{
+    color: var(--parchment-dim) !important;
+    font-weight: 400;
+    font-size: 0.78rem;
+}}
+
+/* Selectboxes and their dropdown menus */
+.stSelectbox [data-baseweb="select"] > div {{
+    background: var(--ink-raised) !important;
+    border-color: var(--hairline) !important;
+    color: var(--parchment) !important;
+}}
+.stSelectbox [data-baseweb="select"] span,
+.stSelectbox [data-baseweb="select"] div {{
+    color: var(--parchment) !important;
+}}
+.stSelectbox [data-baseweb="select"] svg {{
+    fill: var(--parchment-dim) !important;
+}}
+[data-baseweb="popover"],
+[data-baseweb="popover"] ul,
+[data-baseweb="menu"] {{
+    background: var(--ink-raised) !important;
+    border: 1px solid var(--hairline) !important;
+}}
+[data-baseweb="popover"] li,
+[role="option"] {{
+    background: var(--ink-raised) !important;
+    color: var(--parchment) !important;
+}}
+[data-baseweb="popover"] li:hover,
+[role="option"]:hover,
+[aria-selected="true"][role="option"] {{
+    background: var(--ink-line) !important;
+    color: var(--turmeric) !important;
+}}
+
+/* Radio buttons, toggle & file uploader */
+.stRadio [role="radiogroup"] label,
+.stRadio [role="radiogroup"] p,
+.stToggle label p,
+[data-testid="stFileUploader"] *,
+[data-testid="stFileUploaderDropzone"] * {{
+    color: var(--parchment) !important;
+}}
+[data-testid="stFileUploaderDropzone"] button {{
+    background: transparent !important;
+    color: var(--turmeric) !important;
+    border: 1px solid var(--turmeric) !important;
+}}
+[data-testid="stFileUploaderDropzone"] small {{
+    color: var(--parchment-dim) !important;
+}}
+.stRadio [role="radio"] > div:first-child {{
+    border-color: var(--parchment-dim) !important;
+}}
+
+/* Progress bar / alerts / expanders stay legible in both themes */
+[data-testid="stProgress"] > div > div > div {{
+    background: var(--hairline) !important;
+}}
+[data-testid="stProgress"] > div > div > div > div {{
+    background-color: var(--turmeric) !important;
+}}
+[data-testid="stAlert"] {{
+    background: var(--ink-raised) !important;
+    color: var(--parchment) !important;
+    border: 1px solid var(--hairline) !important;
+}}
+[data-testid="stAlert"] * {{
+    color: var(--parchment) !important;
+}}
+[data-testid="stExpander"] {{
+    background: var(--ink-raised) !important;
     border: 1px solid var(--hairline) !important;
     border-radius: 4px !important;
-}
-[data-testid="stExpander"] summary {
+}}
+[data-testid="stExpander"] summary {{
     font-size: 0.85rem !important;
     color: var(--parchment-dim) !important;
-}
+}}
+.stMarkdown code {{
+    background: var(--ink-line) !important;
+    color: var(--parchment) !important;
+}}
 </style>
-""", unsafe_allow_html=True)
+"""
+
+
+st.markdown(_theme_css(st.session_state["theme"]), unsafe_allow_html=True)
+
+
+def _sync_theme_from_toggle() -> None:
+    """Keep session_state['theme'] in lockstep with the sidebar toggle."""
+    st.session_state["theme"] = (
+        "light" if st.session_state.get("light_mode_toggle") else "dark"
+    )
 
 
 # ── Helpers ────────────────────────────────────────────────────────────────────
@@ -401,6 +588,42 @@ def render_verification(verification: dict | None) -> None:
     )
 
 
+def render_usage(meta: dict) -> None:
+    """Subtle latency/token footer under an answer, when the server reports it."""
+    timings = meta.get("timings_ms") or {}
+    prompt_tokens = meta.get("prompt_tokens")
+    completion_tokens = meta.get("completion_tokens")
+
+    parts: list[str] = []
+    if isinstance(timings, dict):
+        total_ms = timings.get("total_ms")
+        if isinstance(total_ms, (int, float)):
+            parts.append(f"total {total_ms:.0f} ms")
+        breakdown = " · ".join(
+            f"{label} {timings[key]:.0f} ms"
+            for key, label in (
+                ("normalize_ms", "norm"),
+                ("retrieve_ms", "retrieve"),
+                ("llm_ms", "llm"),
+                ("verify_ms", "verify"),
+            )
+            if isinstance(timings.get(key), (int, float))
+        )
+        if breakdown:
+            parts.append(f"({breakdown})")
+    if isinstance(prompt_tokens, int):
+        parts.append(f"{prompt_tokens} prompt tok")
+    if isinstance(completion_tokens, int):
+        parts.append(f"{completion_tokens} completion tok")
+
+    if not parts:
+        return
+    st.markdown(
+        f'<p class="vv-usage">{" · ".join(parts)}</p>',
+        unsafe_allow_html=True,
+    )
+
+
 def render_feedback(entry: dict, key: str) -> None:
     """Two buttons that append a verdict to the server's feedback log."""
     state_key = f"fb_{key}"
@@ -493,12 +716,24 @@ with st.sidebar:
     st.markdown('<p class="vv-wordmark">VāṇiVerse</p>', unsafe_allow_html=True)
     st.markdown('<p class="vv-script">వాణివర్స్ · the archive</p>', unsafe_allow_html=True)
 
+    st.toggle(
+        "Light mode",
+        value   = st.session_state["theme"] == "light",
+        key     = "light_mode_toggle",
+        on_change = _sync_theme_from_toggle,
+        help    = "Switch between the espresso dark reading room and warm parchment.",
+    )
+
     st.markdown('<div class="vv-divider">॥</div>', unsafe_allow_html=True)
 
     # ── Health ─────────────────────────────────────────────────────────────────
     api_ready = ensure_api_ready()
     health    = get_health() if api_ready else None
     if health:
+        ollama_model = health.get("ollama_model") or "qwen3.5:4b"
+        model_available = bool(health.get("ollama_model_available", False))
+        model_dot = "var(--banyan)" if model_available else "var(--copper)"
+        model_note = "available" if model_available else "not found"
         st.markdown(f"""
 <div class="vv-ledger">
     <div class="vv-ledger-row">
@@ -516,6 +751,11 @@ with st.sidebar:
     <div class="vv-ledger-row">
         <span class="vv-ledger-label">LLM</span>
         <span class="vv-ledger-value">{health.get('llm_backend', '?').upper()}</span>
+    </div>
+    <div class="vv-ledger-row">
+        <span class="vv-ledger-label">Model</span>
+        <span class="vv-ledger-value"><span class="vv-dot" style="background:{model_dot};"></span>{ollama_model}
+            <span style="color:var(--parchment-dim);font-size:0.68rem;">({model_note})</span></span>
     </div>
 </div>
 """, unsafe_allow_html=True)
@@ -550,7 +790,15 @@ with st.sidebar:
             progress.progress(0.15, text="Parsing pages…")
             result = ingest_file(uploaded)
             progress.progress(0.95, text="Saving index…")
-            if result and "total_chunks" in result:
+            if result and result.get("status") == "skipped_unchanged":
+                progress.progress(1.0, text="Already indexed")
+                st.info(
+                    f"{result.get('source', 'This document')} is already in the archive "
+                    f"and unchanged — skipped re-ingestion "
+                    f"({result.get('total_chunks', 0)} chunks, "
+                    f"{result.get('total_vectors', 0)} vectors in index)."
+                )
+            elif result and "total_chunks" in result:
                 progress.progress(1.0, text="Done")
                 replaced = result.get("replaced_chunks", 0)
                 note = f" (replaced {replaced} old chunks)" if replaced else ""
@@ -723,6 +971,7 @@ for _idx, msg in enumerate(st.session_state.messages):
                     f'</p>',
                     unsafe_allow_html=True,
                 )
+                render_usage(meta)
             render_verification(msg.get("verification"))
             render_sources(msg.get("sources", []))
             render_feedback(msg, key=f"msg{_idx}")
@@ -785,6 +1034,9 @@ if prompt:
         chunks  = data.get("total_chunks_retrieved", 0)
         threshold_used = data.get("score_threshold_used")
         verification   = data.get("verification")
+        timings_ms     = data.get("timings_ms")
+        prompt_tokens  = data.get("prompt_tokens")
+        completion_tokens = data.get("completion_tokens")
 
         # Render answer
         st.markdown(answer)
@@ -802,6 +1054,12 @@ if prompt:
             f'</p>',
             unsafe_allow_html=True,
         )
+        live_meta = {
+            "timings_ms":        timings_ms,
+            "prompt_tokens":     prompt_tokens,
+            "completion_tokens": completion_tokens,
+        }
+        render_usage(live_meta)
 
         render_verification(verification)
 
@@ -820,6 +1078,9 @@ if prompt:
                 "model":                 model,
                 "total_chunks_retrieved": chunks,
                 "score_threshold_used":  threshold_used,
+                "timings_ms":            timings_ms,
+                "prompt_tokens":         prompt_tokens,
+                "completion_tokens":     completion_tokens,
             },
         }
         st.session_state.messages.append(entry)

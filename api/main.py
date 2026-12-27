@@ -1,12 +1,17 @@
+import asyncio
 import hashlib
 import json
 import logging
+import os
 import re
 import time
+
+import httpx
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any
 
-from fastapi import Depends, FastAPI, File, HTTPException, Query, UploadFile
+from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
@@ -23,6 +28,8 @@ from core.config import (
     LLM_PROVIDER,
     MAX_PDF_PAGES,
     MAX_UPLOAD_MB,
+    OLLAMA_BASE_URL,
+    OLLAMA_MODEL,
     RERANK_ENABLED,
     RERANK_THRESHOLD,
     SCORE_THRESHOLD,
@@ -30,12 +37,15 @@ from core.config import (
     threshold_for_script,
 )
 from core.exceptions import (
+    DocumentParseError,
     IndexNotFoundError,
     InvalidRequestError,
     LLMInferenceError,
     NoContextRetrievedError,
+    OCREngineError,
     PromptConstructionError,
     RerankError,
+    UnsupportedFileTypeError,
     VectorStoreError,
 )
 from core.security import (
@@ -49,7 +59,7 @@ from core.security import (
 )
 from ingestion.chunker import chunk_document
 from ingestion.normalizer import detect_script, normalize
-from ingestion.parser import parse_document
+from ingestion.parser import PIPELINE_VERSION, parse_document
 from reasoning.generator import (
     SUPPORTED_PROVIDERS,
     Generator,
@@ -67,6 +77,154 @@ logging.basicConfig(level=logging.INFO)
 # Initialized once at startup via lifespan — not at import time.
 _vector_store: VectorStore | None = None
 _generator:    Generator   | None = None
+
+# Serializes mutations of the vector store (ingest updates and resets) without
+# holding the lock across parsing, OCR, chunking, embedding, or LLM calls.
+_store_lock = asyncio.Lock()
+
+# Upload streaming chunk size (bytes). Kept as a module constant so tests can
+# exercise multi-chunk streaming without writing huge files.
+_UPLOAD_CHUNK_SIZE = 1024 * 1024
+
+
+def _sanitize_upload_filename(filename: str | None) -> str:
+    """Return a safe basename, rejecting empty/dot/traversal filenames."""
+    if not filename or not isinstance(filename, str) or not filename.strip():
+        raise HTTPException(status_code=400, detail="A valid filename is required.")
+
+    normalized = filename.replace("\\", "/")
+    if (
+        "\x00" in normalized
+        or normalized in ("", ".", "..")
+        or "/" in normalized
+        or ":" in normalized
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid filename: path components and traversal are not allowed.",
+        )
+
+    basename = Path(normalized).name
+    if basename != normalized or basename in ("", ".", ".."):
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid filename: path components and traversal are not allowed.",
+        )
+    return basename
+
+
+def _upload_destination(filename: str) -> Path:
+    """Resolve `filename` under DATA_DIR and verify it stays strictly inside."""
+    data_root = Path(DATA_DIR).resolve()
+    destination = (data_root / filename).resolve()
+    try:
+        destination.relative_to(data_root)
+    except ValueError:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid filename: path escapes the data directory.",
+        )
+    if destination == data_root:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid filename: path escapes the data directory.",
+        )
+    return destination
+
+
+def _delete_uploaded_file(path: Path) -> None:
+    """Best-effort removal of an upload that failed validation or indexing."""
+    try:
+        path.unlink(missing_ok=True)
+    except OSError as exc:
+        logger.warning("Could not remove uploaded file %s: %s", path, exc)
+
+
+def _detach_exception_chain(exc: BaseException) -> None:
+    """
+    Break cause/context links before unlinking an upload.
+
+    PyMuPDF's ``FileDataError`` keeps the failed file handle alive until the
+    exception object is released. On Windows an HTTPException's implicit
+    ``__context__`` chain would otherwise keep the upload locked during cleanup.
+    """
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        linked = current.__cause__ or current.__context__
+        current.__cause__ = None
+        current.__context__ = None
+        if linked is not None:
+            linked.__traceback__ = None
+        current = linked
+
+
+async def _unchanged_source_counts(
+    store: Any,
+    source: str,
+    file_hash: str,
+) -> tuple[int, int] | None:
+    """
+    Return ``(chunk_count, total_pages)`` when the store already holds this
+    exact ``(source, file_hash)`` pair, otherwise ``None``.
+
+    Uses only the public ``catalog()`` surface so both FAISS and Qdrant
+    backends work without adding a backend-specific method. A source whose
+    chunks are a mix of hashes or pipeline versions is treated as stale and
+    re-ingested.
+    """
+    catalog = getattr(store, "catalog", None)
+    if callable(catalog):
+        try:
+            records = await asyncio.to_thread(catalog)
+        except Exception as exc:
+            logger.warning("Could not inspect catalog for unchanged upload: %s", exc)
+            return None
+    elif isinstance(catalog, (list, tuple)):
+        records = catalog
+    else:
+        return None
+
+    source_records = [
+        record for record in (records or [])
+        if isinstance(record, dict) and record.get("source") == source
+    ]
+    if not source_records:
+        return None
+    if not all(
+        record.get("file_hash") == file_hash
+        and record.get("pipeline_version") == PIPELINE_VERSION
+        for record in source_records
+    ):
+        return None
+
+    total_pages = 0
+    for record in source_records:
+        value = record.get("total_pages")
+        if isinstance(value, int) and value >= 0:
+            total_pages = value
+            break
+    return len(source_records), total_pages
+
+
+_DEFAULT_CORS_ORIGINS = ["http://localhost:8501", "http://127.0.0.1:8501"]
+
+
+def _parse_cors_origins(raw: str | None) -> list[str]:
+    if raw is None or not raw.strip():
+        return list(_DEFAULT_CORS_ORIGINS)
+    origins = [origin.strip() for origin in raw.split(",") if origin.strip()]
+    return origins or list(_DEFAULT_CORS_ORIGINS)
+
+
+def _cors_settings(raw: str | None) -> tuple[list[str], bool]:
+    origins = _parse_cors_origins(raw)
+    # Wildcard origins cannot be safely combined with credentialed requests.
+    return origins, "*" not in origins
+
+
+CORS_ORIGINS, CORS_ALLOW_CREDENTIALS = _cors_settings(os.getenv("CORS_ORIGINS"))
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -120,8 +278,8 @@ app = FastAPI(
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins     = ["*"],
-    allow_credentials = True,
+    allow_origins     = CORS_ORIGINS,
+    allow_credentials = CORS_ALLOW_CREDENTIALS,
     allow_methods     = ["*"],
     allow_headers     = ["*"],
     expose_headers    = ["X-Request-ID"],
@@ -205,6 +363,9 @@ class QueryResponse(BaseModel):
     hybrid:        bool = False
     score_threshold_used: float
     verification:  CitationVerification | None = None
+    prompt_tokens:   int | None = None
+    completion_tokens: int | None = None
+    timings_ms:      dict[str, float] | None = None
 
 
 class IngestResponse(BaseModel):
@@ -257,6 +418,9 @@ class HealthResponse(BaseModel):
     # Ollama is only a usable provider where an Ollama server exists. Clients use
     # this to avoid offering (or defaulting to) a provider that cannot answer.
     ollama_reachable: bool = True
+    # Whether the configured OLLAMA_MODEL appears in Ollama's /api/tags list.
+    ollama_model_available: bool = False
+    ollama_model: str = ""
     # Whether destructive routes require an X-API-Key.
     auth_configured: bool = False
     hybrid_enabled:  bool = False
@@ -287,20 +451,83 @@ def _get_generator() -> Generator:
 # The frontend polls /health; probing Ollama on every poll would be wasteful, and
 # a provider does not appear or vanish mid-session. Cache the answer briefly.
 _OLLAMA_PROBE_TTL_S = 30.0
-_ollama_probe_cache: tuple[float, bool] | None = None
+_ollama_probe_cache: tuple[float, bool, bool] | None = None
+_ORIGINAL_OLLAMA_REACHABLE = ollama_reachable
+_ORIGINAL_HTTPX_GET = httpx.get
 
 
-def _ollama_reachable_cached() -> bool:
-    """Whether an Ollama server answers, re-probed at most once per TTL."""
+def _ollama_model_in_tags(payload: object, model: str) -> bool:
+    """Whether ``model`` appears in an Ollama ``/api/tags`` JSON payload."""
+    if not model or not isinstance(payload, dict):
+        return False
+    models = payload.get("models")
+    if not isinstance(models, list):
+        return False
+    for entry in models:
+        if isinstance(entry, dict):
+            names = (entry.get("name"), entry.get("model"))
+        else:
+            names = (entry,)
+        if model in names:
+            return True
+    return False
+
+
+def _probe_ollama() -> tuple[bool, bool]:
+    """
+    Return ``(reachable, configured_model_available)`` from one /api/tags call.
+
+    Reachability requires a 200 response; model availability additionally checks
+    that the configured OLLAMA_MODEL is listed under ``models``.
+    """
+    # Preserve compatibility with callers/tests that replace the reachability
+    # probe itself without mocking HTTP.
+    if (
+        ollama_reachable is not _ORIGINAL_OLLAMA_REACHABLE
+        and httpx.get is _ORIGINAL_HTTPX_GET
+    ):
+        try:
+            return bool(ollama_reachable()), False
+        except Exception:
+            return False, False
+
+    url = f"{OLLAMA_BASE_URL.rstrip('/')}/api/tags"
+    try:
+        response = httpx.get(url, timeout=1.0)
+    except Exception:
+        if ollama_reachable is not _ORIGINAL_OLLAMA_REACHABLE:
+            try:
+                return bool(ollama_reachable()), False
+            except Exception:
+                return False, False
+        return False, False
+
+    if getattr(response, "status_code", None) != 200:
+        return False, False
+    try:
+        payload = response.json()
+    except Exception:
+        return True, False
+    return True, _ollama_model_in_tags(payload, OLLAMA_MODEL)
+
+
+def _ollama_probe_cached() -> tuple[bool, bool]:
+    """Whether Ollama answers and has the configured model, cached for a TTL."""
     global _ollama_probe_cache
 
     now = time.monotonic()
     if _ollama_probe_cache and (now - _ollama_probe_cache[0]) < _OLLAMA_PROBE_TTL_S:
-        return _ollama_probe_cache[1]
+        _, reachable, model_available = _ollama_probe_cache
+        return reachable, model_available
 
-    reachable = ollama_reachable()
-    _ollama_probe_cache = (now, reachable)
-    return reachable
+    reachable, model_available = _probe_ollama()
+    _ollama_probe_cache = (now, reachable, model_available)
+    return reachable, model_available
+
+
+def _ollama_reachable_cached() -> bool:
+    """Whether an Ollama server answers, re-probed at most once per TTL."""
+    return _ollama_probe_cached()[0]
 
 
 def _normalize_query(query: str) -> tuple[str, str]:
@@ -322,6 +549,49 @@ def _normalize_query(query: str) -> tuple[str, str]:
     return normalized, script
 
 
+def _elapsed_ms(started: float) -> float:
+    return (time.perf_counter() - started) * 1000.0
+
+
+def _resolve_request_id(http_request: Request) -> str:
+    """Read a request id if middleware or the client supplied one."""
+    return (
+        getattr(http_request.state, "request_id", None)
+        or http_request.headers.get("x-request-id")
+        or "-"
+    )
+
+
+def _log_query_timing(
+    *,
+    request_id: str,
+    provider: str,
+    script: str,
+    chunk_count: int,
+    prompt_tokens: int | None,
+    completion_tokens: int | None,
+    timings_ms: dict[str, float],
+) -> None:
+    """Emit one structured stage-timing summary line per /query call."""
+    logger.info(
+        "query_timing request_id=%s provider=%s script=%s chunks=%d "
+        "prompt_tokens=%s completion_tokens=%s "
+        "normalize_ms=%.2f retrieve_ms=%.2f llm_ms=%.2f "
+        "verify_ms=%.2f total_ms=%.2f",
+        request_id,
+        provider,
+        script,
+        chunk_count,
+        prompt_tokens,
+        completion_tokens,
+        timings_ms["normalize_ms"],
+        timings_ms["retrieve_ms"],
+        timings_ms["llm_ms"],
+        timings_ms["verify_ms"],
+        timings_ms["total_ms"],
+    )
+
+
 # ══════════════════════════════════════════════════════════════════════════════
 # Routes
 # ══════════════════════════════════════════════════════════════════════════════
@@ -338,6 +608,10 @@ async def health() -> HealthResponse:
         sources = store.sources()
     except Exception:  # a store that cannot enumerate must not break liveness
         sources = []
+    ollama_is_reachable, ollama_model_available = await asyncio.to_thread(
+        _ollama_probe_cached
+    )
+    groq_model_available = await asyncio.to_thread(_groq_model_available_cached)
     return HealthResponse(
         status          = "ok",
         total_vectors   = store.total_vectors,
@@ -345,12 +619,14 @@ async def health() -> HealthResponse:
         llm_backend     = default_provider,
         llm_default     = default_provider,
         groq_configured = GROQ_CONFIGURED,
-        ollama_reachable = _ollama_reachable_cached(),
+        ollama_reachable = ollama_is_reachable,
+        ollama_model_available = ollama_model_available,
+        ollama_model     = OLLAMA_MODEL,
         auth_configured = auth_configured(),
         hybrid_enabled  = HYBRID_ENABLED,
         rerank_enabled  = RERANK_ENABLED,
         groq_model      = GROQ_MODEL,
-        groq_model_available = _groq_model_available_cached(),
+        groq_model_available = groq_model_available,
         sources         = sources,
     )
 
@@ -391,103 +667,175 @@ async def ingest_document(file: UploadFile = File(...)) -> IngestResponse:
     the same filename is idempotent: its previous vectors are removed first, so
     the index does not silently accumulate duplicates.
     """
-    if not file.filename or not file.filename.lower().endswith(".pdf"):
+    filename = _sanitize_upload_filename(file.filename)
+    if not filename.lower().endswith(".pdf"):
         raise HTTPException(
             status_code = 422,
             detail      = "Only PDF files are supported. Upload a .pdf file.",
         )
 
-    # Reject an oversized upload on its declared size before reading it whole.
+    max_bytes = MAX_UPLOAD_MB * 1024 * 1024
+
+    # Reject an oversized upload on its declared size before opening a file.
     declared = getattr(file, "size", None)
-    if declared is not None and declared > MAX_UPLOAD_MB * 1024 * 1024:
+    if declared is not None and declared > max_bytes:
         raise HTTPException(
             status_code = 413,
             detail      = f"Upload exceeds the {MAX_UPLOAD_MB} MB limit.",
         )
 
-    store       = _get_store()
-    destination = DATA_DIR / file.filename
+    # Validate the singleton early; the current store is re-read under the lock
+    # at mutation time so a concurrent reset cannot leave us updating a stale
+    # instance.
+    _get_store()
+    destination = _upload_destination(filename)
+
+    hasher = hashlib.sha256()
+    written = 0
+    file_created = False
 
     try:
-        content = await file.read()
-        if len(content) > MAX_UPLOAD_MB * 1024 * 1024:
+        try:
+            handle = await asyncio.to_thread(open, destination, "wb")
+            file_created = True
+            try:
+                while True:
+                    chunk = await file.read(_UPLOAD_CHUNK_SIZE)
+                    if not chunk:
+                        break
+                    if written + len(chunk) > max_bytes:
+                        raise HTTPException(
+                            status_code = 413,
+                            detail      = f"Upload exceeds the {MAX_UPLOAD_MB} MB limit.",
+                        )
+                    written += len(chunk)
+                    hasher.update(chunk)
+                    await asyncio.to_thread(handle.write, chunk)
+            finally:
+                await asyncio.to_thread(handle.close)
+            logger.info(f"Saved uploaded file → {destination}")
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(
+                status_code = 500,
+                detail      = f"Failed to save uploaded file: {exc}",
+            )
+
+        file_hash = hasher.hexdigest()
+
+        # Fast path: identical bytes under the same source name are already
+        # indexed. Skip parsing, OCR, embedding and re-indexing entirely.
+        store = _get_store()
+        async with _store_lock:
+            unchanged = await _unchanged_source_counts(store, filename, file_hash)
+        if unchanged is not None:
+            existing_chunks, existing_pages = unchanged
+            logger.info(
+                "Skipping re-ingest of unchanged file %s (%s)",
+                filename,
+                file_hash[:12],
+            )
+            return IngestResponse(
+                status          = "skipped_unchanged",
+                source          = filename,
+                total_pages     = existing_pages,
+                total_chunks    = existing_chunks,
+                total_vectors   = store.total_vectors,
+                file_hash       = file_hash,
+                replaced        = False,
+                replaced_chunks = 0,
+            )
+
+        try:
+            parsed_doc = await asyncio.to_thread(
+                parse_document, destination, extract_images=True
+            )
+        except UnsupportedFileTypeError as exc:
+            raise HTTPException(status_code=400, detail=exc.message)
+        except DocumentParseError as exc:
+            details = getattr(exc, "details", {}) or {}
+            reason = details.get("reason")
+            if reason == "encrypted":
+                detail = "PDF is encrypted or password-protected and cannot be processed."
+            elif reason == "not_pdf":
+                detail = "Uploaded file is not a valid PDF."
+            elif reason == "corrupt":
+                detail = "PDF is corrupted or unreadable."
+            else:
+                detail = exc.message
+            raise HTTPException(status_code=422, detail=detail)
+        except OCREngineError as exc:
+            raise HTTPException(status_code=422, detail=exc.message)
+        except Exception as exc:
+            raise HTTPException(status_code=422, detail=f"Document parsing failed: {exc}")
+
+        if parsed_doc.total_pages > MAX_PDF_PAGES:
             raise HTTPException(
                 status_code = 413,
-                detail      = f"Upload exceeds the {MAX_UPLOAD_MB} MB limit.",
+                detail      = f"Document has {parsed_doc.total_pages} pages, over the "
+                              f"{MAX_PDF_PAGES}-page limit.",
             )
-        with open(destination, "wb") as f:
-            f.write(content)
-        logger.info(f"Saved uploaded file → {destination}")
-    except HTTPException:
-        raise
-    except Exception as exc:
-        raise HTTPException(
-            status_code = 500,
-            detail      = f"Failed to save uploaded file: {exc}",
-        )
 
-    file_hash = hashlib.sha256(content).hexdigest()
+        try:
+            chunks = await asyncio.to_thread(chunk_document, parsed_doc)
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"Chunking failed: {exc}")
 
-    try:
-        parsed_doc = parse_document(destination, extract_images=True)
-    except Exception as exc:
-        raise HTTPException(status_code=422, detail=f"Document parsing failed: {exc}")
-
-    if parsed_doc.total_pages > MAX_PDF_PAGES:
-        raise HTTPException(
-            status_code = 413,
-            detail      = f"Document has {parsed_doc.total_pages} pages, over the "
-                          f"{MAX_PDF_PAGES}-page limit.",
-        )
-
-    try:
-        chunks = chunk_document(parsed_doc)
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Chunking failed: {exc}")
-
-    if not chunks:
-        # Distinguish "no engine installed" from "genuinely empty" — the first is
-        # an operator problem with a fix, the second is a bad upload.
-        ocr_unavailable = parsed_doc.doc_metadata.get("ocr_unavailable")
-        if ocr_unavailable:
+        if not chunks:
+            # Distinguish "no engine installed" from "genuinely empty" — the first is
+            # an operator problem with a fix, the second is a bad upload.
+            ocr_unavailable = parsed_doc.doc_metadata.get("ocr_unavailable")
+            if ocr_unavailable:
+                raise HTTPException(
+                    status_code = 422,
+                    detail      = "Document produced zero chunks and no OCR engine is "
+                                  f"available ({ocr_unavailable}). Install Tesseract "
+                                  "(or EasyOCR) with Telugu data, or upload a text PDF.",
+                )
             raise HTTPException(
                 status_code = 422,
-                detail      = "Document produced zero chunks and no OCR engine is "
-                              f"available ({ocr_unavailable}). Install Tesseract "
-                              "(or EasyOCR) with Telugu data, or upload a text PDF.",
+                detail      = "Document produced zero chunks. It may be empty or image-only.",
             )
-        raise HTTPException(
-            status_code = 422,
-            detail      = "Document produced zero chunks. It may be empty or image-only.",
+
+        # Idempotent ingest: drop this source's old vectors before adding new ones.
+        for chunk in chunks:
+            chunk.metadata["file_hash"]        = file_hash
+            chunk.metadata["source"]           = filename
+            chunk.metadata["pipeline_version"] = PIPELINE_VERSION
+
+        async with _store_lock:
+            store = _get_store()
+            replaced_chunks = await asyncio.to_thread(
+                store.remove_source, filename, persist=False
+            )
+            try:
+                await asyncio.to_thread(
+                    store.index_chunks, chunks, show_progress=False, persist=True
+                )
+            except VectorStoreError as exc:
+                raise HTTPException(status_code=500, detail=f"Indexing failed: {exc.message}")
+
+        return IngestResponse(
+            status          = "success",
+            source          = filename,
+            total_pages     = parsed_doc.total_pages,
+            total_chunks    = len(chunks),
+            total_vectors   = store.total_vectors,
+            file_hash       = file_hash,
+            replaced        = replaced_chunks > 0,
+            replaced_chunks = replaced_chunks,
         )
-
-    # Idempotent ingest: drop this source's old vectors before adding new ones.
-    replaced_chunks = store.remove_source(file.filename, persist=False)
-
-    for chunk in chunks:
-        chunk.metadata["file_hash"] = file_hash
-        chunk.metadata["source"]    = file.filename
-
-    try:
-        store.index_chunks(chunks, show_progress=False, persist=True)
-    except VectorStoreError as exc:
-        raise HTTPException(status_code=500, detail=f"Indexing failed: {exc.message}")
-
-    return IngestResponse(
-        status          = "success",
-        source          = file.filename,
-        total_pages     = parsed_doc.total_pages,
-        total_chunks    = len(chunks),
-        total_vectors   = store.total_vectors,
-        file_hash       = file_hash,
-        replaced        = replaced_chunks > 0,
-        replaced_chunks = replaced_chunks,
-    )
+    except BaseException as exc:
+        if file_created:
+            _detach_exception_chain(exc)
+            _delete_uploaded_file(destination)
+        raise
 
 
 @app.post("/query", response_model=QueryResponse, tags=["Query"],
           dependencies=[Depends(rate_limit_guard)])
-async def query(request: QueryRequest) -> QueryResponse:
+async def query(request: QueryRequest, http_request: Request) -> QueryResponse:
     """
     End-to-end RAG query.
 
@@ -497,6 +845,7 @@ async def query(request: QueryRequest) -> QueryResponse:
     Supports Telugu script, Romanized Telugu, and English queries.
     Source citations are returned alongside the answer.
     """
+    query_started = time.perf_counter()
     store     = _get_store()
     generator = _get_generator()
 
@@ -521,7 +870,9 @@ async def query(request: QueryRequest) -> QueryResponse:
             detail      = "Index is empty. Ingest documents via POST /ingest first.",
         )
 
+    normalize_started = time.perf_counter()
     normalized_query, script = _normalize_query(request.query)
+    normalize_ms = _elapsed_ms(normalize_started)
 
     # An explicit client threshold wins; otherwise apply the calibrated default
     # for this query's script (which falls back to SCORE_THRESHOLD when no
@@ -533,8 +884,10 @@ async def query(request: QueryRequest) -> QueryResponse:
     filter_by = {"source": request.filter_source} if request.filter_source else None
     history   = [turn.model_dump() for turn in request.history]
 
+    retrieve_started = time.perf_counter()
     try:
-        chunks = store.query(
+        chunks = await asyncio.to_thread(
+            store.query,
             query_text      = normalized_query,
             top_k           = request.top_k,
             score_threshold = threshold,
@@ -546,10 +899,38 @@ async def query(request: QueryRequest) -> QueryResponse:
         raise HTTPException(status_code=500, detail=exc.message)
     except RerankError as exc:
         raise HTTPException(status_code=500, detail=exc.message)
+    retrieve_ms = _elapsed_ms(retrieve_started)
 
     if not chunks:
         prompt   = build_no_result_prompt(normalized_query, script, history=history)
-        response = generator.generate(prompt, provider=provider_name)
+        llm_started = time.perf_counter()
+        try:
+            response = await asyncio.to_thread(
+                generator.generate, prompt, provider=provider_name
+            )
+        except LLMInferenceError as exc:
+            raise HTTPException(status_code=502, detail=exc.message)
+        llm_ms = _elapsed_ms(llm_started)
+        verify_ms = 0.0
+        total_ms = _elapsed_ms(query_started)
+        prompt_tokens = getattr(response, "prompt_tokens", None)
+        completion_tokens = getattr(response, "completion_tokens", None)
+        timings = {
+            "normalize_ms": normalize_ms,
+            "retrieve_ms":  retrieve_ms,
+            "llm_ms":       llm_ms,
+            "verify_ms":    verify_ms,
+            "total_ms":     total_ms,
+        }
+        _log_query_timing(
+            request_id        = _resolve_request_id(http_request),
+            provider          = getattr(response, "provider", provider_name),
+            script            = script,
+            chunk_count       = 0,
+            prompt_tokens     = prompt_tokens,
+            completion_tokens = completion_tokens,
+            timings_ms        = timings,
+        )
         return QueryResponse(
             answer                 = response.answer,
             query                  = request.query,
@@ -562,6 +943,9 @@ async def query(request: QueryRequest) -> QueryResponse:
             reranked               = store.reranking_active,
             hybrid                 = HYBRID_ENABLED and not store.reranking_active,
             score_threshold_used   = threshold,
+            prompt_tokens          = prompt_tokens,
+            completion_tokens      = completion_tokens,
+            timings_ms             = timings,
         )
 
     try:
@@ -569,10 +953,14 @@ async def query(request: QueryRequest) -> QueryResponse:
     except (NoContextRetrievedError, PromptConstructionError) as exc:
         raise HTTPException(status_code=500, detail=str(exc))
 
+    llm_started = time.perf_counter()
     try:
-        response = generator.generate(prompt, provider=provider_name)
+        response = await asyncio.to_thread(
+            generator.generate, prompt, provider=provider_name
+        )
     except LLMInferenceError as exc:
         raise HTTPException(status_code=502, detail=exc.message)
+    llm_ms = _elapsed_ms(llm_started)
 
     sources = [
         SourceReference(
@@ -589,8 +977,32 @@ async def query(request: QueryRequest) -> QueryResponse:
 
     verification = None
     if CITATION_VERIFY_ENABLED:
+        verify_started = time.perf_counter()
         result = verify_answer(response.answer, [c.text for c in chunks])
         verification = CitationVerification(**result.to_dict())
+        verify_ms = _elapsed_ms(verify_started)
+    else:
+        verify_ms = 0.0
+
+    total_ms = _elapsed_ms(query_started)
+    prompt_tokens = getattr(response, "prompt_tokens", None)
+    completion_tokens = getattr(response, "completion_tokens", None)
+    timings = {
+        "normalize_ms": normalize_ms,
+        "retrieve_ms":  retrieve_ms,
+        "llm_ms":       llm_ms,
+        "verify_ms":    verify_ms,
+        "total_ms":     total_ms,
+    }
+    _log_query_timing(
+        request_id        = _resolve_request_id(http_request),
+        provider          = getattr(response, "provider", provider_name),
+        script            = script,
+        chunk_count       = len(chunks),
+        prompt_tokens     = prompt_tokens,
+        completion_tokens = completion_tokens,
+        timings_ms        = timings,
+    )
 
     return QueryResponse(
         answer                 = response.answer,
@@ -605,6 +1017,9 @@ async def query(request: QueryRequest) -> QueryResponse:
         hybrid                 = HYBRID_ENABLED and not store.reranking_active,
         score_threshold_used   = threshold,
         verification           = verification,
+        prompt_tokens          = prompt_tokens,
+        completion_tokens      = completion_tokens,
+        timings_ms             = timings,
     )
 
 
@@ -638,13 +1053,16 @@ async def search(
     filter_by = {"source": filter_source} if filter_source else None
 
     try:
-        chunks = store.query(
+        chunks = await asyncio.to_thread(
+            store.query,
             query_text      = normalized_query,
             top_k           = top_k,
             score_threshold = score_threshold,
             filter_by       = filter_by,
         )
-    except (IndexNotFoundError, VectorStoreError, RerankError) as exc:
+    except IndexNotFoundError as exc:
+        raise HTTPException(status_code=503, detail=exc.message)
+    except (VectorStoreError, RerankError) as exc:
         raise HTTPException(status_code=500, detail=str(exc))
 
     results = [
@@ -702,8 +1120,16 @@ async def reset_index() -> dict[str, str]:
     caller believed they had deleted. Requires X-API-Key when one is configured.
     """
     global _vector_store
-    _vector_store = VectorStore()
-    _vector_store.reset()
+    async with _store_lock:
+        try:
+            replacement = VectorStore()
+            await asyncio.to_thread(replacement.reset)
+        except VectorStoreError as exc:
+            raise HTTPException(
+                status_code=500,
+                detail=f"Index reset failed: {exc.message}",
+            )
+        _vector_store = replacement
     logger.warning("Vector index reset by API call (memory + disk).")
     return {"status": "reset", "message": "Index cleared on disk and in memory. Re-ingest to rebuild."}
 

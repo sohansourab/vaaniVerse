@@ -1,5 +1,7 @@
+import json
 import logging
-import pickle
+import os
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -38,6 +40,58 @@ logger = logging.getLogger(__name__)
 
 # Warn once, not once per query, when reranking is configured but unusable.
 _WARNED_NO_RERANKER = False
+
+# Keep the on-disk metadata convention JSON even though core.config's legacy
+# constant still carries the historical .pkl suffix (out of scope to change).
+_DEFAULT_FAISS_META_PATH = str(Path(FAISS_META_PATH).with_suffix(".json"))
+
+# Qdrant client timeout is tunable at import time via the environment and is
+# also re-read per client construction so tests/deployments can override it.
+_DEFAULT_QDRANT_TIMEOUT_S = 10.0
+
+
+def _env_qdrant_timeout() -> float:
+    raw = os.getenv("QDRANT_TIMEOUT_S")
+    if raw is None or not raw.strip():
+        return _DEFAULT_QDRANT_TIMEOUT_S
+    try:
+        return float(raw)
+    except ValueError:
+        logger.warning(
+            "Invalid QDRANT_TIMEOUT_S=%r; falling back to %ss.",
+            raw,
+            _DEFAULT_QDRANT_TIMEOUT_S,
+        )
+        return _DEFAULT_QDRANT_TIMEOUT_S
+
+
+_QDRANT_TIMEOUT_S_IMPORTED = _env_qdrant_timeout()
+QDRANT_TIMEOUT_S = _QDRANT_TIMEOUT_S_IMPORTED
+
+
+def _resolve_qdrant_timeout() -> float:
+    if QDRANT_TIMEOUT_S != _QDRANT_TIMEOUT_S_IMPORTED:
+        try:
+            return float(QDRANT_TIMEOUT_S)
+        except (TypeError, ValueError):
+            logger.warning(
+                "Invalid QDRANT_TIMEOUT_S=%r; falling back to %ss.",
+                QDRANT_TIMEOUT_S,
+                _DEFAULT_QDRANT_TIMEOUT_S,
+            )
+            return _DEFAULT_QDRANT_TIMEOUT_S
+    return _env_qdrant_timeout()
+
+
+def _new_temp_path(destination: Path) -> str:
+    """Create an empty temp file next to `destination` and return its path."""
+    fd, tmp_path = tempfile.mkstemp(
+        prefix=f".{destination.name}.",
+        suffix=".tmp",
+        dir=str(destination.parent),
+    )
+    os.close(fd)
+    return tmp_path
 
 
 # ── Result dataclass ───────────────────────────────────────────────────────────
@@ -84,13 +138,13 @@ class FAISSVectorStore:
 
     Persistence:
         - index    → .faiss  (FAISS binary format)
-        - metadata → .pkl    (list of dicts, positionally aligned with index)
+        - metadata → .json   (UTF-8 JSON list of dicts, positionally aligned)
     """
 
     def __init__(
         self,
         index_path: str = FAISS_INDEX_PATH,
-        meta_path:  str = FAISS_META_PATH,
+        meta_path:  str = _DEFAULT_FAISS_META_PATH,
         embedding_dim: int = EMBEDDING_DIM,
     ):
         self.index_path    = index_path
@@ -280,16 +334,38 @@ class FAISSVectorStore:
                 logger.warning(f"Could not remove {path}: {exc}")
 
     def save(self) -> None:
-        """Persists the FAISS index and metadata to disk."""
+        """Persists the FAISS index and metadata atomically to disk."""
         if self._index is None or self._index.ntotal == 0:
             raise VectorStoreError(
                 "Cannot save an empty FAISS index.",
                 details={"index_path": self.index_path},
             )
+
+        index_dest = Path(self.index_path)
+        meta_dest = Path(self.meta_path)
+        index_tmp: str | None = None
+        meta_tmp: str | None = None
+
         try:
-            faiss.write_index(self._index, self.index_path)
-            with open(self.meta_path, "wb") as f:
-                pickle.dump(self._metadata, f, protocol=pickle.HIGHEST_PROTOCOL)
+            # Write both files to same-directory temp paths and flush them to
+            # disk before replacing either destination.
+            index_tmp = _new_temp_path(index_dest)
+            faiss.write_index(self._index, index_tmp)
+            with open(index_tmp, "r+b") as f:
+                f.flush()
+                os.fsync(f.fileno())
+
+            meta_tmp = _new_temp_path(meta_dest)
+            with open(meta_tmp, "w", encoding="utf-8") as f:
+                json.dump(self._metadata, f, ensure_ascii=False, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
+
+            os.replace(index_tmp, index_dest)
+            index_tmp = None
+            os.replace(meta_tmp, meta_dest)
+            meta_tmp = None
+
             logger.info(f"FAISS index saved → {self.index_path}")
             logger.info(f"Metadata saved    → {self.meta_path}")
         except Exception as exc:
@@ -297,9 +373,18 @@ class FAISSVectorStore:
                 "Failed to save FAISS index to disk.",
                 details={"error": str(exc), "index_path": self.index_path},
             )
+        finally:
+            for tmp_path in (index_tmp, meta_tmp):
+                if tmp_path is not None:
+                    try:
+                        os.unlink(tmp_path)
+                    except FileNotFoundError:
+                        pass
+                    except OSError as exc:  # pragma: no cover - filesystem dependent
+                        logger.warning("Could not remove temp file %s: %s", tmp_path, exc)
 
     def load(self) -> None:
-        """Loads a persisted FAISS index and metadata from disk."""
+        """Loads a persisted FAISS index and JSON metadata from disk."""
         if not Path(self.index_path).exists():
             raise IndexNotFoundError(
                 f"FAISS index file not found: {self.index_path}",
@@ -310,19 +395,55 @@ class FAISSVectorStore:
                 f"FAISS metadata file not found: {self.meta_path}",
                 details={"meta_path": self.meta_path},
             )
+
         try:
-            self._index    = faiss.read_index(self.index_path)
-            with open(self.meta_path, "rb") as f:
-                self._metadata = pickle.load(f)
-            logger.info(
-                f"FAISS index loaded ← {self.index_path} "
-                f"({self._index.ntotal} vectors)"
+            index = faiss.read_index(self.index_path)
+            with open(self.meta_path, "r", encoding="utf-8") as f:
+                metadata = json.load(f)
+        except json.JSONDecodeError as exc:
+            raise VectorStoreError(
+                "Failed to load FAISS metadata: invalid JSON.",
+                details={"error": str(exc), "meta_path": self.meta_path},
+            )
+        except (OSError, UnicodeDecodeError) as exc:
+            raise VectorStoreError(
+                "Failed to load FAISS index or metadata from disk.",
+                details={
+                    "error": str(exc),
+                    "index_path": self.index_path,
+                    "meta_path": self.meta_path,
+                },
             )
         except Exception as exc:
             raise VectorStoreError(
                 "Failed to load FAISS index from disk.",
                 details={"error": str(exc), "index_path": self.index_path},
             )
+
+        if not isinstance(metadata, list) or not all(
+            isinstance(item, dict) for item in metadata
+        ):
+            raise VectorStoreError(
+                "FAISS metadata file is invalid: expected a JSON list of objects.",
+                details={"meta_path": self.meta_path},
+            )
+        if index.ntotal != len(metadata):
+            raise VectorStoreError(
+                "FAISS index and metadata size mismatch.",
+                details={
+                    "vectors": int(index.ntotal),
+                    "metadata": len(metadata),
+                    "index_path": self.index_path,
+                    "meta_path": self.meta_path,
+                },
+            )
+
+        self._index = index
+        self._metadata = metadata
+        logger.info(
+            f"FAISS index loaded ← {self.index_path} "
+            f"({self._index.ntotal} vectors)"
+        )
 
     @property
     def total_vectors(self) -> int:
@@ -352,8 +473,9 @@ class QdrantVectorStore:
     ):
         self.collection    = collection
         self.embedding_dim = embedding_dim
+        timeout = _resolve_qdrant_timeout()
         try:
-            self._client = QdrantClient(host=host, port=port, timeout=10)
+            self._client = QdrantClient(host=host, port=port, timeout=timeout)
         except Exception as exc:
             raise VectorStoreError(
                 f"Cannot connect to Qdrant at {host}:{port}.",

@@ -79,7 +79,7 @@ def test_trim_of_nothing_is_empty():
 
 # ── build_prompt ───────────────────────────────────────────────────────────────
 
-def test_build_prompt_carries_history_without_rendering_it():
+def test_build_prompt_carries_history_in_delimited_untrusted_block():
     history = [
         {"role": "user", "content": "prior question about eruka"},
         {"role": "assistant", "content": "prior answer"},
@@ -87,8 +87,16 @@ def test_build_prompt_carries_history_without_rendering_it():
     package = build_prompt("ఎరుక అంటే ఏమిటి?", [_chunk()], "telugu", history=history)
 
     assert package.history == history
-    # History informs the model as chat turns, never as citable evidence.
-    assert "prior question" not in package.user_prompt
+    assert "<conversation_history>" in package.user_prompt
+    assert "</conversation_history>" in package.user_prompt
+    history_block = package.user_prompt.split("<conversation_history>", 1)[1]
+    history_block = history_block.split("</conversation_history>", 1)[0]
+    assert "prior question about eruka" in history_block
+    assert "prior answer" in history_block
+    # History informs the model as delimited chat context, never as citable evidence.
+    context_block = package.user_prompt.split("<context>", 1)[1]
+    context_block = context_block.split("</context>", 1)[0]
+    assert "prior question" not in context_block
     assert "SOURCE BLOCKS" in package.user_prompt
 
 

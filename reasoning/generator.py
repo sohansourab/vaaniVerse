@@ -1,4 +1,9 @@
 import logging
+import math
+import os
+import random
+import re
+import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 
@@ -22,6 +27,280 @@ logger = logging.getLogger(__name__)
 
 # Provider names accepted by the API / config.
 SUPPORTED_PROVIDERS: tuple[str, ...] = ("ollama", "groq")
+
+
+# ── Provider reliability configuration ─────────────────────────────────────────
+
+_DEFAULT_LLM_TIMEOUT_S = 120.0
+_DEFAULT_LLM_MAX_RETRIES = 2
+_DEFAULT_LLM_RETRY_BACKOFF_S = 0.5
+
+
+def _positive_float_or_default(value: object, default: float) -> float:
+    try:
+        parsed = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(parsed) or parsed <= 0:
+        return default
+    return parsed
+
+
+def _max_retries_or_default(value: object, default: int) -> int:
+    if isinstance(value, bool):
+        return default
+    try:
+        parsed = int(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return default
+    if parsed < 0:
+        return default
+    return parsed
+
+
+def _env_positive_float(name: str, default: float) -> float:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    return _positive_float_or_default(raw, default)
+
+
+def _env_max_retries(name: str, default: int) -> int:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    return _max_retries_or_default(raw, default)
+
+
+_IMPORTED_LLM_TIMEOUT_S = _env_positive_float("LLM_TIMEOUT_S", _DEFAULT_LLM_TIMEOUT_S)
+_IMPORTED_LLM_MAX_RETRIES = _env_max_retries("LLM_MAX_RETRIES", _DEFAULT_LLM_MAX_RETRIES)
+_IMPORTED_LLM_RETRY_BACKOFF_S = _env_positive_float(
+    "LLM_RETRY_BACKOFF_S", _DEFAULT_LLM_RETRY_BACKOFF_S
+)
+
+# Public module-level settings (also allow explicit monkeypatching in tests).
+LLM_TIMEOUT_S = _IMPORTED_LLM_TIMEOUT_S
+LLM_MAX_RETRIES = _IMPORTED_LLM_MAX_RETRIES
+LLM_RETRY_BACKOFF_S = _IMPORTED_LLM_RETRY_BACKOFF_S
+
+
+def _resolve_timeout_s(override: float | None = None) -> float:
+    if override is not None:
+        return _positive_float_or_default(override, _DEFAULT_LLM_TIMEOUT_S)
+    if LLM_TIMEOUT_S != _IMPORTED_LLM_TIMEOUT_S:
+        return _positive_float_or_default(LLM_TIMEOUT_S, _DEFAULT_LLM_TIMEOUT_S)
+    return _env_positive_float("LLM_TIMEOUT_S", _DEFAULT_LLM_TIMEOUT_S)
+
+
+def _resolve_max_retries(override: int | None = None) -> int:
+    if override is not None:
+        return _max_retries_or_default(override, _DEFAULT_LLM_MAX_RETRIES)
+    if LLM_MAX_RETRIES != _IMPORTED_LLM_MAX_RETRIES:
+        return _max_retries_or_default(LLM_MAX_RETRIES, _DEFAULT_LLM_MAX_RETRIES)
+    return _env_max_retries("LLM_MAX_RETRIES", _DEFAULT_LLM_MAX_RETRIES)
+
+
+def _resolve_retry_backoff_s(override: float | None = None) -> float:
+    if override is not None:
+        return _positive_float_or_default(override, _DEFAULT_LLM_RETRY_BACKOFF_S)
+    if LLM_RETRY_BACKOFF_S != _IMPORTED_LLM_RETRY_BACKOFF_S:
+        return _positive_float_or_default(
+            LLM_RETRY_BACKOFF_S, _DEFAULT_LLM_RETRY_BACKOFF_S
+        )
+    return _env_positive_float("LLM_RETRY_BACKOFF_S", _DEFAULT_LLM_RETRY_BACKOFF_S)
+
+
+def _sleep(seconds: float) -> None:
+    """Single indirection around time.sleep so tests can patch it out."""
+    time.sleep(seconds)
+
+
+def _backoff_delay_s(attempt: int, base: float) -> float:
+    """Exponential backoff with jitter after 1-based failed `attempt`."""
+    exponential = base * (2 ** max(0, attempt - 1))
+    return exponential * random.uniform(0.5, 1.0)
+
+
+def _extract_status_code(exc: BaseException) -> int | None:
+    response = getattr(exc, "response", None)
+    status = getattr(response, "status_code", None)
+    if isinstance(status, int) and not isinstance(status, bool):
+        return status
+    status = getattr(exc, "status_code", None)
+    if isinstance(status, int) and not isinstance(status, bool):
+        return status
+    # Some callers/tests use lightweight exception doubles that only put the
+    # status in the message (e.g. RuntimeError("HTTP 503")).
+    match = re.search(
+        r"\b(?:http(?:\s+status)?|status(?:\s+code)?|code)\s*[:=]?\s*(\d{3})\b",
+        str(exc),
+        flags=re.IGNORECASE,
+    )
+    if match:
+        return int(match.group(1))
+    return None
+
+
+def _error_type(exc: BaseException) -> str:
+    status = _extract_status_code(exc)
+    if status is not None:
+        return f"HTTP {status}"
+    return type(exc).__name__
+
+
+def _is_transient_error(exc: BaseException) -> bool:
+    """Retry only timeouts, network errors, HTTP 429, and HTTP 5xx."""
+    status = _extract_status_code(exc)
+    if status is not None:
+        return status == 429 or 500 <= status < 600
+
+    if isinstance(
+        exc,
+        (
+            httpx.TimeoutException,
+            httpx.TransportError,
+            TimeoutError,
+            ConnectionError,
+        ),
+    ):
+        return True
+
+    class_names = {cls.__name__ for cls in type(exc).__mro__}
+    if class_names & {"APITimeoutError", "APIConnectionError"}:
+        return True
+
+    message = str(exc).lower()
+    transient_markers = (
+        "timed out",
+        "timeout",
+        "connection refused",
+        "connection reset",
+        "connection error",
+        "temporarily unavailable",
+        "network error",
+        "rate limit",
+    )
+    return any(marker in message for marker in transient_markers)
+
+
+def _log_provider_failure(
+    *,
+    provider: str,
+    model: str,
+    attempt: int,
+    max_attempts: int,
+    exc: BaseException,
+    final: bool,
+) -> None:
+    logger_method = logger.error if final else logger.warning
+    logger_method(
+        "%s LLM request failed: provider=%s model=%s attempt=%d/%d "
+        "error_type=%s transient=%s error=%s",
+        "Final" if final else "Retrying",
+        provider,
+        model,
+        attempt,
+        max_attempts,
+        _error_type(exc),
+        _is_transient_error(exc),
+        str(exc)[:200],
+    )
+
+
+def _usage_int(value: object) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value
+
+
+def _usage_field(usage: object, name: str) -> int | None:
+    if usage is None:
+        return None
+    if isinstance(usage, dict):
+        return _usage_int(usage.get(name))
+    return _usage_int(getattr(usage, name, None))
+
+
+_THINK_BLOCK_RE = re.compile(
+    r"\s*\x3cthink\x3e.*?\x3c/think\x3e\s*",
+    re.IGNORECASE | re.DOTALL,
+)
+_LEADING_THINK_CLOSE_RE = re.compile(
+    r"^.*\x3c/think\x3e\s*",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def _strip_reasoning_tags(text: str) -> str:
+    """Remove leaked chain-of-thought tags before returning answer text."""
+    cleaned = _THINK_BLOCK_RE.sub(" ", text)
+    cleaned = _LEADING_THINK_CLOSE_RE.sub("", cleaned)
+    return cleaned.strip()
+
+
+class ProviderOutput(str):
+    """
+    Per-call provider result: completion text plus token usage for that call.
+
+    Subclasses ``str`` so callers that treat ``provider.generate()`` as plain text
+    keep working, while ``Generator.generate()`` reads token usage from the
+    returned value rather than shared mutable attributes on the provider.
+    """
+
+    prompt_tokens: int | None
+    completion_tokens: int | None
+
+    def __new__(
+        cls,
+        text: str,
+        prompt_tokens: int | None = None,
+        completion_tokens: int | None = None,
+    ) -> "ProviderOutput":
+        instance = super().__new__(cls, text)
+        instance.prompt_tokens = _usage_int(prompt_tokens)
+        instance.completion_tokens = _usage_int(completion_tokens)
+        return instance
+
+    @property
+    def text(self) -> str:
+        return str(self)
+
+    def __repr__(self) -> str:
+        return (
+            f"ProviderOutput(text={str(self)!r}, "
+            f"prompt_tokens={self.prompt_tokens!r}, "
+            f"completion_tokens={self.completion_tokens!r})"
+        )
+
+
+def _coerce_provider_output(
+    result: object,
+    provider_name: str,
+) -> tuple[str, int | None, int | None]:
+    """Normalize a provider return value into ``(text, prompt, completion)``."""
+    if isinstance(result, ProviderOutput):
+        return (
+            str(result),
+            _usage_int(result.prompt_tokens),
+            _usage_int(result.completion_tokens),
+        )
+    if isinstance(result, str):
+        # Legacy providers / test fakes may still return a plain string.
+        return result, None, None
+    if isinstance(result, (tuple, list)) and len(result) == 3 and isinstance(result[0], str):
+        return result[0], _usage_int(result[1]), _usage_int(result[2])
+    text = getattr(result, "text", None)
+    if isinstance(text, str):
+        return (
+            text,
+            _usage_int(getattr(result, "prompt_tokens", None)),
+            _usage_int(getattr(result, "completion_tokens", None)),
+        )
+    raise LLMInferenceError(
+        f"Provider '{provider_name}' returned an unsupported result type: "
+        f"{type(result).__name__}.",
+        details={"provider": provider_name, "result_type": type(result).__name__},
+    )
 
 
 def ollama_reachable(
@@ -101,11 +380,17 @@ class OllamaProvider(LLMProvider):
         base_url:    str   = OLLAMA_BASE_URL,
         model:       str   = OLLAMA_MODEL,
         temperature: float = OLLAMA_TEMPERATURE,
+        timeout:     float | None = None,
+        max_retries: int | None = None,
+        retry_backoff_s: float | None = None,
     ) -> None:
         self._base_url    = base_url.rstrip("/")
         self._chat_url    = f"{self._base_url}/api/chat"
         self._model       = model
         self._temperature = temperature
+        self._timeout_override = timeout
+        self._max_retries_override = max_retries
+        self._retry_backoff_override = retry_backoff_s
 
     @property
     def model_name(self) -> str:
@@ -119,14 +404,18 @@ class OllamaProvider(LLMProvider):
         history:       list[dict] | None = None,
         temperature:   float | None = None,
         max_tokens:    int   = 1024,
-        timeout:       int   = 120,   # local inference can be slow on CPU/small GPUs
+        timeout:       float | None = None,   # local inference can be slow on CPU/small GPUs
         **kwargs,
-    ) -> str:
+    ) -> ProviderOutput:
         """
         Sends a chat request to the local Ollama `/api/chat` endpoint.
 
+        Retries only transient failures (timeouts, network errors, HTTP 429/5xx)
+        with bounded exponential backoff. Non-transient 4xx errors fail fast.
+
         Raises:
-            LLMInferenceError: On connection failure, timeout, or empty response.
+            LLMInferenceError: On connection failure, timeout, non-retryable HTTP
+                error, or empty response.
         """
         messages = []
         if system_prompt:
@@ -135,45 +424,91 @@ class OllamaProvider(LLMProvider):
         messages.append({"role": "user", "content": prompt})
 
         payload = {
-            "model":  self._model,
-            "stream": False,
+            "model":      self._model,
+            "stream":     False,
+            "think":      False,
+            "keep_alive": os.getenv("OLLAMA_KEEP_ALIVE", "30m"),
             "options": {
                 "temperature": self._temperature if temperature is None else temperature,
                 "num_predict": max_tokens,
+                "num_ctx":     int(os.getenv("OLLAMA_NUM_CTX", "4096")),
             },
             "messages": messages,
         }
 
-        try:
-            resp = httpx.post(self._chat_url, json=payload, timeout=timeout)
-            resp.raise_for_status()
-            data = resp.json()
-        except httpx.TimeoutException as exc:
-            raise LLMInferenceError(
-                f"Ollama request timed out after {timeout}s.",
-                details={"model": self._model, "base_url": self._base_url},
-            ) from exc
-        except Exception as exc:
-            # Name the endpoint: on a hosted deployment the usual cause is that
-            # nothing is listening on the configured OLLAMA_BASE_URL at all.
-            raise LLMInferenceError(
-                f"Ollama API call failed at {self._base_url}: {str(exc)[:200]}",
-                details={"model": self._model, "base_url": self._base_url, "error": str(exc)},
-            ) from exc
+        effective_timeout = _resolve_timeout_s(
+            timeout if timeout is not None else self._timeout_override
+        )
+        max_retries = _resolve_max_retries(self._max_retries_override)
+        retry_backoff_s = _resolve_retry_backoff_s(self._retry_backoff_override)
+        max_attempts = max_retries + 1
 
-        answer = data.get("message", {}).get("content", "").strip()
-        if not answer:
-            raise LLMInferenceError(
-                "Ollama returned an empty response.",
-                details={"model": self._model, "raw_response": str(data)[:200]},
+        for attempt in range(1, max_attempts + 1):
+            try:
+                resp = httpx.post(
+                    self._chat_url, json=payload, timeout=effective_timeout
+                )
+                resp.raise_for_status()
+                data = resp.json()
+            except Exception as exc:
+                transient = _is_transient_error(exc)
+                is_final = not transient or attempt >= max_attempts
+                _log_provider_failure(
+                    provider=self.name,
+                    model=self._model,
+                    attempt=attempt,
+                    max_attempts=max_attempts,
+                    exc=exc,
+                    final=is_final,
+                )
+                if not is_final:
+                    delay = _backoff_delay_s(attempt, retry_backoff_s)
+                    _sleep(delay)
+                    continue
+
+                is_timeout = isinstance(exc, (httpx.TimeoutException, TimeoutError)) or (
+                    type(exc).__name__ in {"APITimeoutError"}
+                )
+                if is_timeout:
+                    message = f"Ollama request timed out after {effective_timeout}s."
+                else:
+                    message = (
+                        f"Ollama API call failed at {self._base_url}: {str(exc)[:200]}"
+                    )
+                raise LLMInferenceError(
+                    message,
+                    details={
+                        "provider": self.name,
+                        "model": self._model,
+                        "base_url": self._base_url,
+                        "attempts": attempt,
+                        "max_attempts": max_attempts,
+                        "error_type": _error_type(exc),
+                        "error": str(exc),
+                    },
+                ) from exc
+
+            answer = data.get("message", {}).get("content", "").strip()
+            if not answer:
+                raise LLMInferenceError(
+                    "Ollama returned an empty response.",
+                    details={"model": self._model, "raw_response": str(data)[:200]},
+                )
+
+            prompt_tokens = _usage_int(data.get("prompt_eval_count"))
+            completion_tokens = _usage_int(data.get("eval_count"))
+            logger.info(
+                f"Ollama [{self._model}] — "
+                f"prompt_tokens={prompt_tokens}, "
+                f"completion_tokens={completion_tokens}"
+            )
+            return ProviderOutput(
+                answer,
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
             )
 
-        logger.info(
-            f"Ollama [{self._model}] — "
-            f"prompt_tokens={data.get('prompt_eval_count')}, "
-            f"completion_tokens={data.get('eval_count')}"
-        )
-        return answer
+        raise AssertionError("unreachable")  # pragma: no cover
 
 
 # ── Groq provider (opt-in) ─────────────────────────────────────────────────────
@@ -195,11 +530,17 @@ class GroqProvider(LLMProvider):
         model:       str   = GROQ_MODEL,
         temperature: float = GROQ_TEMPERATURE,
         max_tokens:  int   = GROQ_MAX_TOKENS,
+        timeout:     float | None = None,
+        max_retries: int | None = None,
+        retry_backoff_s: float | None = None,
     ) -> None:
         self._api_key     = api_key
         self._model       = model
         self._temperature = temperature
         self._max_tokens  = max_tokens
+        self._timeout_override = timeout
+        self._max_retries_override = max_retries
+        self._retry_backoff_override = retry_backoff_s
         self._client: Groq | None = None
 
     @property
@@ -226,10 +567,14 @@ class GroqProvider(LLMProvider):
         *,
         system_prompt: str | None = None,
         history:       list[dict] | None = None,
+        timeout:       float | None = None,
         **kwargs,
-    ) -> str:
+    ) -> ProviderOutput:
         """
         Sends a chat request to the Groq API.
+
+        Retries only transient failures (timeouts, network errors, HTTP 429/5xx)
+        with bounded exponential backoff. Auth and other 4xx errors fail fast.
 
         Raises:
             LLMInferenceError: If the key is missing, on API error/timeout, or on
@@ -243,39 +588,78 @@ class GroqProvider(LLMProvider):
         messages.extend(history or [])
         messages.append({"role": "user", "content": prompt})
 
-        try:
-            response = client.chat.completions.create(
-                model       = self._model,
-                messages    = messages,
-                max_tokens  = self._max_tokens,
-                temperature = self._temperature,
-            )
-        except Exception as exc:
-            # The model id and the provider's own message are the two things that
-            # actually explain a failure here — a retired model id, a revoked key,
-            # a rate limit. A bare "Groq API call failed." tells the operator
-            # nothing, and is what a dead default model looks like from outside.
-            raise LLMInferenceError(
-                f"Groq API call failed for model '{self._model}': {str(exc)[:200]}",
-                details={"model": self._model, "error": str(exc)},
-            ) from exc
+        effective_timeout = _resolve_timeout_s(
+            timeout if timeout is not None else self._timeout_override
+        )
+        max_retries = _resolve_max_retries(self._max_retries_override)
+        retry_backoff_s = _resolve_retry_backoff_s(self._retry_backoff_override)
+        max_attempts = max_retries + 1
+
+        response = None
+        for attempt in range(1, max_attempts + 1):
+            try:
+                response = client.chat.completions.create(
+                    model       = self._model,
+                    messages    = messages,
+                    max_tokens  = self._max_tokens,
+                    temperature = self._temperature,
+                    timeout     = effective_timeout,
+                )
+                break
+            except Exception as exc:
+                transient = _is_transient_error(exc)
+                is_final = not transient or attempt >= max_attempts
+                _log_provider_failure(
+                    provider=self.name,
+                    model=self._model,
+                    attempt=attempt,
+                    max_attempts=max_attempts,
+                    exc=exc,
+                    final=is_final,
+                )
+                if not is_final:
+                    delay = _backoff_delay_s(attempt, retry_backoff_s)
+                    _sleep(delay)
+                    continue
+                # The model id and the provider's own message are the two things
+                # that actually explain a failure here — a retired model id, a
+                # revoked key, a rate limit. A bare "Groq API call failed." tells
+                # the operator nothing, and is what a dead default model looks
+                # like from outside.
+                raise LLMInferenceError(
+                    f"Groq API call failed for model '{self._model}': {str(exc)[:200]}",
+                    details={
+                        "provider": self.name,
+                        "model": self._model,
+                        "attempts": attempt,
+                        "max_attempts": max_attempts,
+                        "error_type": _error_type(exc),
+                        "error": str(exc),
+                    },
+                ) from exc
 
         choice = response.choices[0]
-        answer = choice.message.content
+        answer = _strip_reasoning_tags(choice.message.content or "")
 
-        if not answer or not answer.strip():
+        if not answer:
             raise LLMInferenceError(
                 "Groq returned an empty response.",
                 details={"model": self._model, "finish_reason": choice.finish_reason},
             )
 
         usage = getattr(response, "usage", None)
+        prompt_tokens = _usage_field(usage, "prompt_tokens")
+        completion_tokens = _usage_field(usage, "completion_tokens")
         logger.info(
             f"Groq [{self._model}] — "
-            f"prompt_tokens={getattr(usage, 'prompt_tokens', None)}, "
-            f"completion_tokens={getattr(usage, 'completion_tokens', None)}"
+            f"prompt_tokens={prompt_tokens}, "
+            f"completion_tokens={completion_tokens}"
         )
-        return answer.strip()
+        return ProviderOutput(
+            answer,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+        )
 
 
 # ── Groq model discovery ───────────────────────────────────────────────────────
@@ -421,10 +805,13 @@ class Generator:
             GeneratedResponse (includes the `provider` that was used).
         """
         active = self.get_provider(provider)
-        answer = active.generate(
+        raw_output = active.generate(
             package.user_prompt,
             system_prompt=package.system_prompt,
             history=package.history,
+        )
+        answer, prompt_tokens, completion_tokens = _coerce_provider_output(
+            raw_output, active.name
         )
         return GeneratedResponse(
             answer            = answer,
@@ -433,6 +820,6 @@ class Generator:
             provider          = active.name,
             backend           = active.name,
             sources_used      = _extract_source_metadata(package),
-            prompt_tokens     = None,
-            completion_tokens = None,
+            prompt_tokens     = prompt_tokens,
+            completion_tokens = completion_tokens,
         )

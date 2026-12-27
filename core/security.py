@@ -20,12 +20,15 @@ workers, and a shared demo key is not per-user auth.
 from __future__ import annotations
 
 import hmac
+import ipaddress
 import logging
+import os
 import threading
 import time
 import uuid
 from collections import deque
 from dataclasses import dataclass, field
+from functools import lru_cache
 
 from fastapi import Header, HTTPException, Request, status
 from fastapi.responses import JSONResponse
@@ -39,6 +42,55 @@ from core.config import (
 )
 
 logger = logging.getLogger(__name__)
+
+# Comma-separated IPs/CIDRs allowed to supply X-Forwarded-For. Empty means no
+# proxy is trusted, so the socket peer is always used. Kept independent of
+# core.config so the HTTP security layer can be configured without importing
+# the full application config.
+_TRUSTED_PROXIES_DEFAULT = os.getenv("TRUSTED_PROXIES", "")
+TRUSTED_PROXIES = _TRUSTED_PROXIES_DEFAULT
+
+
+@lru_cache(maxsize=16)
+def _parse_trusted_proxies(raw: str) -> tuple[
+    ipaddress.IPv4Network | ipaddress.IPv6Network, ...
+]:
+    networks: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
+    for entry in raw.split(","):
+        entry = entry.strip()
+        if not entry:
+            continue
+        try:
+            networks.append(ipaddress.ip_network(entry, strict=False))
+        except ValueError:
+            logger.warning("Ignoring invalid TRUSTED_PROXIES entry: %r", entry)
+    return tuple(networks)
+
+
+def _trusted_proxies_raw() -> str:
+    # Prefer an explicit runtime monkeypatch/test override of the module value;
+    # otherwise read the environment so deployments/tests can set it after import.
+    raw = (
+        TRUSTED_PROXIES
+        if TRUSTED_PROXIES != _TRUSTED_PROXIES_DEFAULT
+        else os.getenv("TRUSTED_PROXIES", "")
+    )
+    if isinstance(raw, str):
+        return raw
+    return ",".join(str(item) for item in raw)
+
+
+def _is_trusted_proxy(peer: str | None) -> bool:
+    if not peer:
+        return False
+    raw = _trusted_proxies_raw()
+    if not raw.strip():
+        return False
+    try:
+        address = ipaddress.ip_address(peer)
+    except ValueError:
+        return False
+    return any(address in network for network in _parse_trusted_proxies(raw))
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -122,12 +174,14 @@ _INGEST_ROUTES = ("/ingest",)
 
 
 def _client_key(request: Request) -> str:
-    # Trust X-Forwarded-For only as a hint; a public deployment should terminate
-    # TLS and set it at a proxy. Falls back to the socket peer.
+    """Rate-limit key: honour X-Forwarded-For only from a trusted proxy peer."""
+    peer = request.client.host if request.client else "unknown"
     forwarded = request.headers.get("x-forwarded-for")
-    if forwarded:
-        return forwarded.split(",")[0].strip()
-    return request.client.host if request.client else "unknown"
+    if forwarded and _is_trusted_proxy(peer):
+        first_hop = forwarded.split(",")[0].strip()
+        if first_hop:
+            return first_hop
+    return peer or "unknown"
 
 
 def rate_limit_guard(request: Request) -> None:

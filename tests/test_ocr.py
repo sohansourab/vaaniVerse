@@ -117,6 +117,66 @@ def test_ocr_image_rejects_a_missing_image():
 
 # ── parser fallback ──────────────────────────────────────────────────────────
 
+def test_mojibake_heuristic_flags_legacy_telugu_sample_and_clean_telugu():
+    sample = "10. eTqdüT‡ m≥T¢ nD>∑TqT? ªªH˚ HÓe&ÉqTμμ"
+    clean = "రాముడు అడవికి వెళ్ళాడు. ఇది స్వచ్ఛమైన తెలుగు వచనం."
+
+    assert parser._looks_like_corrupted_text(sample) is True
+    assert parser._looks_like_corrupted_text("xêáద్üôఎత్త్") is True
+    assert parser._looks_like_corrupted_text(clean) is False
+
+
+def test_mojibake_text_layer_triggers_ocr_fallback(tmp_path, monkeypatch):
+    sample = "10. eTqdüT‡ m≥T¢ nD>∑TqT? ªªH˚ HÓe&ÉqTμμ"
+    path = _make_text_pdf(
+        tmp_path / "legacy_font.pdf",
+        "placeholder text that is long enough to exceed the character threshold",
+    )
+    monkeypatch.setattr(parser, "_extract_text_from_page", lambda _page: sample)
+    monkeypatch.setattr(parser, "resolve_engine", lambda *_a, **_k: "tesseract")
+
+    calls = []
+
+    def fake_ocr(image, **kwargs):
+        calls.append(kwargs)
+        return OCRResult(
+            text="సరైన తెలుగు పాఠ్యం",
+            engine="tesseract",
+            mean_confidence=0.88,
+        )
+
+    monkeypatch.setattr(parser, "ocr_image", fake_ocr)
+
+    doc = parser.parse_document(str(path))
+
+    assert len(calls) == 1
+    assert calls[0]["engine"] == "tesseract"
+    assert calls[0]["lang"] == parser.config.OCR_LANG
+    assert doc.doc_metadata["ocr_pages"] == 1
+    assert doc.pages[0].raw_text == "సరైన తెలుగు పాఠ్యం"
+    assert doc.pages[0].metadata["ocr_engine"] == "tesseract"
+
+
+def test_clean_telugu_unicode_does_not_trigger_ocr(tmp_path, monkeypatch):
+    clean = "రాముడు అడవికి వెళ్ళాడు. ఇది స్వచ్ఛమైన తెలుగు వచనం."
+    path = _make_text_pdf(
+        tmp_path / "clean_telugu.pdf",
+        "placeholder text that is long enough to exceed the character threshold",
+    )
+    monkeypatch.setattr(parser, "_extract_text_from_page", lambda _page: clean)
+    monkeypatch.setattr(parser, "resolve_engine", lambda *_a, **_k: "tesseract")
+
+    def explode(*_a, **_k):
+        raise AssertionError("clean Telugu Unicode must not trigger OCR")
+
+    monkeypatch.setattr(parser, "ocr_image", explode)
+
+    doc = parser.parse_document(str(path))
+
+    assert doc.doc_metadata["ocr_pages"] == 0
+    assert doc.pages[0].raw_text == clean
+
+
 def test_text_pdf_never_touches_the_ocr_engine(tmp_path, monkeypatch):
     def explode(*_a, **_k):
         raise AssertionError("OCR must not run for a page that already has text")

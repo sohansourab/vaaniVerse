@@ -1,10 +1,10 @@
 [theme]
-base = "dark"
-primaryColor = "#D9A441"
-backgroundColor = "#14110F"
-secondaryBackgroundColor = "#1C1815"
-textColor = "#EAE2D0"
-font = "sans serif"
+base = "light"
+primaryColor = "#D4A338"           # gold slider, radio & focus accents instead of red
+backgroundColor = "#141210"        # matches your main reading room dark bg
+secondaryBackgroundColor = "rgb(255, 255, 255)" # matches your sidebar & inputs
+textColor = "#E8E2D5"              # warm off-white for crisp readability
+
 
 [client]
 toolbarMode = "minimal"

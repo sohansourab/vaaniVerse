@@ -9,6 +9,7 @@ from __future__ import annotations
 import pytest
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
+from starlette.requests import Request
 
 from core import security
 from core.security import (
@@ -119,9 +120,16 @@ def test_recent_requests_keeps_newest_last_and_honours_the_limit():
     assert recent_requests(2) == [{"i": 3}, {"i": 4}]
 
 
-def test_forwarded_for_header_selects_the_client_key():
-    TestClient(_app()).get("/ping", headers={"X-Forwarded-For": "1.2.3.4, 5.6.7.8"})
-    assert recent_requests()[-1]["client"] == "1.2.3.4"
+def test_forwarded_for_header_selects_the_client_key(monkeypatch):
+    monkeypatch.setattr(security, "TRUSTED_PROXIES", "10.0.0.1")
+    request = Request({
+        "type": "http",
+        "method": "GET",
+        "path": "/ping",
+        "headers": [(b"x-forwarded-for", b"1.2.3.4, 5.6.7.8")],
+        "client": ("10.0.0.1", 12345),
+    })
+    assert security._client_key(request) == "1.2.3.4"
 
 
 # ── blanket auth middleware ────────────────────────────────────────────────────
