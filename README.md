@@ -1,16 +1,6 @@
----
-title: VāṇiVerse
-emoji: 🛕
-colorFrom: yellow
-colorTo: indigo
-sdk: gradio
-sdk_version: 6.34.0
-python_version: "3.11"
-app_file: app.py
-short_description: Multilingual RAG Q&A for Telugu, Tenglish & English PDFs
----
 
-# VāṇiVerse
+
+# VāṇiVerse - ![Demo](https://huggingface.co/spaces/sohansourab/vaaniverse)
 
 Multilingual (Telugu, Romanized Telugu/Tenglish, English) RAG pipeline with hybrid retrieval, OCR fallback for legacy-font PDFs, and inline source citations.
 
