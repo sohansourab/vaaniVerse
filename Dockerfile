@@ -13,36 +13,55 @@ ENV PATH="/opt/venv/bin:$PATH"
 
 WORKDIR /app
 COPY requirements.txt ./
-RUN pip install --upgrade pip && pip install -r requirements.txt
+# CPU-only torch: Azure Container Apps has no GPU, and the default PyPI wheel
+# pulls CUDA libraries that this image never uses.
+RUN pip install --upgrade pip \
+    && pip install -r requirements.txt \
+    && pip install --force-reinstall --no-cache-dir torch --index-url https://download.pytorch.org/whl/cpu
 
 
 # ── Runtime stage ──────────────────────────────────────────────────────────────
 FROM python:3.12-slim AS runtime
 
 # libgomp1 is required by torch/faiss CPU builds.
+# tesseract + Telugu/English data keep the OCR fallback available for scanned PDFs.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends libgomp1 \
+    && apt-get install -y --no-install-recommends \
+        libgomp1 \
+        tesseract-ocr \
+        tesseract-ocr-tel \
+        tesseract-ocr-eng \
     && rm -rf /var/lib/apt/lists/*
 
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     PATH="/opt/venv/bin:$PATH" \
-    PORT=8000 \
+    PORT=7860 \
+    HOST=0.0.0.0 \
+    GRADIO_SERVER_NAME=0.0.0.0 \
     EMBEDDING_DEVICE=cpu \
-    HOST=0.0.0.0
+    EMBEDDING_BATCH_SIZE=16 \
+    LLM_PROVIDER=groq \
+    VECTOR_BACKEND=faiss \
+    HYBRID_ENABLED=true \
+    OCR_DPI=300 \
+    HF_HOME=/home/appuser/.cache/huggingface \
+    XDG_CACHE_HOME=/home/appuser/.cache
 
 COPY --from=builder /opt/venv /opt/venv
 
 WORKDIR /app
 COPY . .
 
-# Non-root user; /app/data is the mount point for the persisted FAISS index.
+# Non-root user. /app/data holds uploaded PDFs and the FAISS index.
+# Cache dirs hold BGE-M3 and tinyasr model downloads.
 RUN useradd --create-home --uid 10001 appuser \
     && mkdir -p /app/data/documents /app/data/vectors \
-    && chown -R appuser:appuser /app
+        /home/appuser/.cache/huggingface /home/appuser/.cache \
+    && chown -R appuser:appuser /app /home/appuser
 USER appuser
 
-EXPOSE 8000
+EXPOSE 7860
 
-# The platform may inject PORT; fall back to 8000 locally.
-CMD ["sh", "-c", "uvicorn api.main:app --host 0.0.0.0 --port ${PORT:-8000}"]
+# Azure Container Apps maps ingress to this port. PORT can be overridden.
+CMD ["python", "app.py"]

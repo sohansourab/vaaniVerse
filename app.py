@@ -1,9 +1,6 @@
-import spaces
-
-# Gradio entrypoint for deploying VāṇiVerse on Hugging Face Spaces ZeroGPU.
+# Gradio entrypoint for a CPU-only VāṇiVerse deployment (Azure Container Apps).
 # A thin "Reading Room" UI over the existing ingestion, retrieval, and reasoning
 # modules. The FastAPI service, Streamlit UI, tests, and core logic are unchanged.
-# `import spaces` must stay first so it runs before torch/gradio/VāṇiVerse imports.
 
 import hashlib
 import html
@@ -18,8 +15,8 @@ from typing import Any
 
 from dotenv import load_dotenv
 
-# Load a local .env when present, then apply Spaces-friendly defaults.
-# Real environment variables (including Hugging Face Secrets) always win.
+# Load a local .env when present, then apply container-friendly defaults.
+# Real environment variables always win.
 load_dotenv()
 
 os.environ.setdefault("LLM_PROVIDER", "groq")
@@ -29,6 +26,7 @@ os.environ.setdefault("HYBRID_ENABLED", "true")
 os.environ.setdefault("SCORE_THRESHOLD_TELUGU", "0.41")
 os.environ.setdefault("SCORE_THRESHOLD_ROMAN", "0.40")
 os.environ.setdefault("OCR_DPI", "300")
+os.environ.setdefault("EMBEDDING_DEVICE", "cpu")
 
 import gradio as gr
 
@@ -43,10 +41,15 @@ from core.exceptions import (
 from ingestion.chunker import chunk_document
 from ingestion.normalizer import detect_script, normalize
 from ingestion.parser import PIPELINE_VERSION, parse_document
-from reasoning.generator import Generator
-from reasoning.prompter import build_no_result_prompt, build_prompt
+from reasoning.generator import GeneratedResponse, Generator, GroqProvider
+from reasoning.prompter import PromptPackage, build_no_result_prompt, build_prompt
 from reasoning.verify import verify_answer
 from retrieval.vector_store import VectorStore
+
+try:
+    from tinyasr import Model as TinyASRModel
+except ImportError:
+    TinyASRModel = None
 
 logger = logging.getLogger("vaaniverse.app")
 
@@ -56,9 +59,11 @@ logger = logging.getLogger("vaaniverse.app")
 
 _INIT_LOCK = threading.Lock()
 _STORE_LOCK = threading.RLock()
+_ASR_LOCK = threading.Lock()
 _store: VectorStore | None = None
 _generator: Generator | None = None
 _store_error: str | None = None
+_asr_models: dict[str, Any] = {}
 
 _EXAMPLE_QUERIES = [
     "నేను ఎవరు?",
@@ -69,6 +74,16 @@ _EXAMPLE_QUERIES = [
 
 _SNIPPET_CHARS = 420
 _SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
+
+# tinyasr pack IDs, not ISO language codes. Telugu lives in the Dravidian pack.
+_VOICE_PACKS = {
+    "te": ("ta-te-kn-ml", "te"),
+    "en": ("en-es-it-pt", "en"),
+}
+_VOICE_LANG_LABELS = {
+    "Telugu": "te",
+    "English": "en",
+}
 
 
 def _get_store() -> VectorStore:
@@ -104,14 +119,26 @@ def _provider_name() -> str:
     return (config.LLM_PROVIDER or "groq").lower()
 
 
-def _provider_config_error(provider: str) -> str | None:
-    if provider == "groq" and not config.GROQ_CONFIGURED:
-        return (
-            "Groq is selected but `GROQ_API_KEY` is not configured. Add it as a "
-            "Space secret (Settings -> Variables and secrets), or set "
-            "`LLM_PROVIDER=ollama`."
-        )
-    return None
+def _normalize_groq_key(value: str | None) -> str:
+    return (value or "").strip()
+
+
+def _redact_secret(text: str, secret: str) -> str:
+    if secret and secret in text:
+        return text.replace(secret, "***")
+    return text
+
+
+def _provider_config_error(provider: str, groq_api_key: str | None = None) -> str | None:
+    if provider != "groq":
+        return None
+    if _normalize_groq_key(groq_api_key) or config.GROQ_CONFIGURED:
+        return None
+    return (
+        "Groq is selected but `GROQ_API_KEY` is not configured. Paste your own "
+        "Groq key in **Use your own Groq key**, set `GROQ_API_KEY` in the "
+        "environment, or set `LLM_PROVIDER=ollama`."
+    )
 
 
 def _index_status_markdown() -> str:
@@ -163,21 +190,61 @@ def _finish(result: dict[str, Any], started: float) -> dict[str, Any]:
     return result
 
 
-@spaces.GPU(duration=60)
-def _run_rag(question: str, raw_history: list[dict]) -> dict[str, Any]:
+def _sources_from_package(package: PromptPackage) -> list[dict]:
+    """Citation metadata matching Generator.generate(), used for BYOK answers."""
+    return [
+        {
+            "chunk_id": chunk.chunk_id,
+            "source": chunk.metadata.get("source", "unknown"),
+            "page_number": chunk.metadata.get("page_number", "?"),
+            "score": round(chunk.score, 4),
+            "retrieval_score": round(chunk.retrieval_score, 4),
+            "script": chunk.metadata.get("script", "unknown"),
+            "text": (chunk.text or "")[:1200],
+        }
+        for chunk in package.context_chunks
+    ]
+
+
+def _generate_with_byok(package: PromptPackage, api_key: str) -> GeneratedResponse:
+    """Run Groq with a request-scoped key. The shared Generator cache is unused."""
+    provider = GroqProvider(api_key=api_key)
+    raw = provider.generate(
+        package.user_prompt,
+        system_prompt=package.system_prompt,
+        history=package.history,
+    )
+    return GeneratedResponse(
+        answer=str(raw),
+        query=package.query,
+        model=provider.model_name,
+        provider="groq",
+        backend="groq",
+        sources_used=_sources_from_package(package),
+        prompt_tokens=getattr(raw, "prompt_tokens", None),
+        completion_tokens=getattr(raw, "completion_tokens", None),
+    )
+
+
+def _run_rag(
+    question: str,
+    raw_history: list[dict],
+    groq_api_key: str | None = None,
+) -> dict[str, Any]:
     """Retrieve, prompt, generate, and optionally verify citations."""
     started = time.perf_counter()
     script = detect_script(question)
     normalized_query = normalize(question, transliterate=True)
     threshold = config.threshold_for_script(script)
-    provider_name = _provider_name()
+    byok_key = _normalize_groq_key(groq_api_key)
+    provider_name = "groq" if byok_key else _provider_name()
     result = _base_result(
         script=script,
         threshold=threshold,
         provider=provider_name,
     )
 
-    config_error = _provider_config_error(provider_name)
+    config_error = _provider_config_error(provider_name, byok_key)
     if config_error:
         result["answer"] = f"**Configuration needed:** {config_error}"
         return _finish(result, started)
@@ -217,13 +284,18 @@ def _run_rag(question: str, raw_history: list[dict]) -> dict[str, Any]:
             prompt = build_prompt(
                 normalized_query, chunks, script, history=raw_history
             )
-        response = generator.generate(prompt, provider=provider_name)
+        if byok_key:
+            response = _generate_with_byok(prompt, byok_key)
+        else:
+            response = generator.generate(prompt, provider=provider_name)
     except LLMInferenceError as exc:
-        result["answer"] = f"**LLM error:** {html.escape(exc.message)}"
+        message = _redact_secret(exc.message, byok_key)
+        result["answer"] = f"**LLM error:** {html.escape(message)}"
         return _finish(result, started)
     except Exception as exc:
         logger.exception("Generation failed")
-        result["answer"] = f"**Generation failed:** {html.escape(str(exc))}"
+        message = _redact_secret(str(exc), byok_key)
+        result["answer"] = f"**Generation failed:** {html.escape(message)}"
         return _finish(result, started)
 
     verification = None
@@ -321,6 +393,7 @@ def respond(
     message: str,
     display_history: list[dict] | None,
     raw_history: list[dict] | None,
+    groq_api_key: str | None = None,
 ) -> tuple[str, list[dict], list[dict]]:
     """Handle one chat turn from the Gradio UI."""
     message = (message or "").strip()
@@ -331,7 +404,7 @@ def respond(
         return "", display_history, raw_history
 
     display_history.append({"role": "user", "content": message})
-    result = _run_rag(message, raw_history)
+    result = _run_rag(message, raw_history, groq_api_key=groq_api_key)
     display_history.append(
         {"role": "assistant", "content": _format_assistant_message(result)}
     )
@@ -377,12 +450,10 @@ def _ingest_failure(message: str) -> tuple[str, str]:
     return f"**Ingestion failed:** {html.escape(message)}", _index_status_markdown()
 
 
-@spaces.GPU(duration=120)
-def _ingest_pdf_on_gpu(file_path: str) -> tuple[bool, str]:
-    """Parse, chunk, embed, and index one PDF inside a ZeroGPU allocation.
+def _ingest_pdf_file(file_path: str) -> tuple[bool, str]:
+    """Parse, chunk, embed, and index one PDF on CPU.
 
-    ``file_path`` is a plain string so only picklable data crosses the fork
-    boundary. Returns ``(succeeded, status_or_error_message)``.
+    Returns ``(succeeded, status_or_error_message)``.
     """
     if not file_path:
         return False, "Choose a PDF file first."
@@ -483,7 +554,7 @@ def _ingest_pdf_on_gpu(file_path: str) -> tuple[bool, str]:
 
 
 def ingest_pdf(file_obj: Any) -> tuple[str, str]:
-    """Gradio handler: normalize the upload to a plain path, then run on GPU."""
+    """Gradio handler: normalize the upload to a plain path, then ingest."""
     if not file_obj:
         return _ingest_failure("Choose a PDF file first.")
 
@@ -494,12 +565,12 @@ def ingest_pdf(file_obj: Any) -> tuple[str, str]:
     if not file_path:
         return _ingest_failure("Choose a PDF file first.")
 
-    ok, message = _ingest_pdf_on_gpu(file_path)
+    ok, message = _ingest_pdf_file(file_path)
     if not ok:
         return _ingest_failure(message)
 
-    # The GPU function runs in a forked ZeroGPU worker, so reload the
-    # persisted index into this process for later queries and status labels.
+    # Reload the persisted index so later queries and status labels see it,
+    # and drop the BM25 cache so hybrid retrieval rebuilds from the new index.
     store = _get_store()
     try:
         with _STORE_LOCK:
@@ -516,12 +587,91 @@ def ingest_pdf(file_obj: Any) -> tuple[str, str]:
 
 
 # ══════════════════════════════════════════════════════════════════════════════
+# Voice input (CPU tinyasr; optional on hosts without a wheel)
+# ══════════════════════════════════════════════════════════════════════════════
+
+
+def _asr_available() -> bool:
+    return TinyASRModel is not None
+
+
+def _asr_threads() -> int:
+    raw = os.getenv("TINYASR_THREADS", "2")
+    try:
+        threads = int(raw)
+    except (TypeError, ValueError):
+        threads = 2
+    return min(64, max(1, threads))
+
+
+def _voice_language_code(label: str | None) -> str:
+    return _VOICE_LANG_LABELS.get((label or "Telugu").strip(), "te")
+
+
+def _audio_filepath(audio_obj: Any) -> str | None:
+    if not audio_obj:
+        return None
+    if isinstance(audio_obj, (str, Path)):
+        path = str(audio_obj)
+        return path or None
+    if isinstance(audio_obj, dict):
+        path = str(audio_obj.get("path") or audio_obj.get("name") or "")
+        return path or None
+    path = str(getattr(audio_obj, "path", None) or getattr(audio_obj, "name", "") or "")
+    return path or None
+
+
+def _get_asr_model(language: str) -> Any:
+    pack_id, _lang = _VOICE_PACKS[language]
+    cached = _asr_models.get(pack_id)
+    if cached is not None:
+        return cached
+    with _ASR_LOCK:
+        cached = _asr_models.get(pack_id)
+        if cached is None:
+            cached = TinyASRModel(pack_id, threads=_asr_threads())
+            _asr_models[pack_id] = cached
+        return cached
+
+
+def transcribe_voice(audio_obj: Any, language_label: str, current_question: str) -> tuple[str, str]:
+    """Turn a microphone clip or uploaded recording into a question string."""
+    current_question = current_question or ""
+    if not _asr_available():
+        return current_question, (
+            "Voice input needs `tinyasr`, which is available in the Linux "
+            "Docker image. Type the question instead on this machine."
+        )
+
+    file_path = _audio_filepath(audio_obj)
+    if not file_path:
+        return current_question, "Record or upload a short Telugu or English clip first."
+    if not Path(file_path).exists():
+        return current_question, "The recording could not be read."
+
+    language = _voice_language_code(language_label)
+    _pack_id, lang_code = _VOICE_PACKS[language]
+    try:
+        model = _get_asr_model(language)
+        result = model.transcribe(file_path, language=lang_code)
+        text = " ".join(str(getattr(result, "text", "") or "").split())
+    except Exception as exc:
+        logger.exception("Voice transcription failed")
+        return current_question, f"Voice transcription failed: {html.escape(str(exc))}"
+
+    if not text:
+        return current_question, "No speech was detected. Try again, closer to the microphone."
+    return text, f"Heard ({language_label}): {html.escape(text)}"
+
+
+# ══════════════════════════════════════════════════════════════════════════════
 # Gradio UI
 # ══════════════════════════════════════════════════════════════════════════════
 
 _ACTIVE_PROVIDER = _provider_name()
 
 _HEAD = """
+<meta name="color-scheme" content="light">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Noto+Sans+Telugu:wght@400;500;600;700&display=swap" rel="stylesheet">
@@ -635,6 +785,26 @@ _THEME = gr.themes.Base(
     chatbot_text_size="15px",
     accordion_text_color="#1f1e1b",
     accordion_text_color_dark="#1f1e1b",
+    code_background_fill="#f0ede6",
+    code_background_fill_dark="#f0ede6",
+    table_text_color="#1f1e1b",
+    table_text_color_dark="#1f1e1b",
+    table_border_color="#e6e3dc",
+    table_border_color_dark="#e6e3dc",
+    table_even_background_fill="#ffffff",
+    table_even_background_fill_dark="#ffffff",
+    table_odd_background_fill="#f5f3ee",
+    table_odd_background_fill_dark="#f5f3ee",
+    table_row_focus="#f6e9e2",
+    table_row_focus_dark="#f6e9e2",
+    checkbox_background_color="#ffffff",
+    checkbox_background_color_dark="#ffffff",
+    checkbox_border_color="#e6e3dc",
+    checkbox_border_color_dark="#e6e3dc",
+    checkbox_label_background_fill="#ffffff",
+    checkbox_label_background_fill_dark="#ffffff",
+    checkbox_label_text_color="#1f1e1b",
+    checkbox_label_text_color_dark="#1f1e1b",
     shadow_drop="none",
     shadow_drop_lg="none",
     shadow_inset="none",
@@ -647,8 +817,11 @@ _THEME = gr.themes.Base(
 )
 
 _CSS = """
-:root {
-  color-scheme: light;
+:root,
+.dark,
+.gradio-container,
+.gradio-container.dark {
+  color-scheme: light !important;
   --vv-paper: #faf9f6;
   --vv-card: #ffffff;
   --vv-hairline: #e6e3dc;
@@ -657,6 +830,17 @@ _CSS = """
   --vv-accent: #c25934;
   --vv-accent-hover: #a94b2b;
   --vv-accent-soft: #f6e9e2;
+  --code-background-fill: #f0ede6 !important;
+  --table-odd-background-fill: #f5f3ee !important;
+  --table-even-background-fill: #ffffff !important;
+  --table-text-color: #1f1e1b !important;
+  --table-border-color: #e6e3dc !important;
+  --body-background-fill: #faf9f6 !important;
+  --body-text-color: #1f1e1b !important;
+  --block-background-fill: #ffffff !important;
+  --input-background-fill: #ffffff !important;
+  --background-fill-primary: #ffffff !important;
+  --background-fill-secondary: #faf9f6 !important;
 }
 
 html, body, gradio-app {
@@ -665,10 +849,11 @@ html, body, gradio-app {
   font-family: "Inter", "Noto Sans Telugu", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif !important;
   -webkit-font-smoothing: antialiased;
   text-rendering: optimizeLegibility;
+  color-scheme: light !important;
 }
 
 .gradio-container {
-  color-scheme: light;
+  color-scheme: light !important;
   max-width: none !important;
   width: 100% !important;
   margin: 0 !important;
@@ -677,11 +862,21 @@ html, body, gradio-app {
   font-family: "Inter", "Noto Sans Telugu", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif !important;
 }
 
-/* Keep inline code and file previews readable in OS dark mode */
+/* Keep inline code and file previews readable when the OS is in dark mode.
+   Gradio's dark tokens otherwise paint Markdown <code> and File rows near-black. */
 code,
 .prose code,
-.md code {
+.md code,
+.md :not(pre) > code,
+.prose :not(pre) > code,
+#vaniverse-index-status code,
+#vaniverse-ingest-status code,
+.dark code,
+.dark .md code,
+.dark .prose code,
+.dark .md :not(pre) > code {
   background: #f0ede6 !important;
+  background-color: #f0ede6 !important;
   color: #1f1e1b !important;
   border: 1px solid #e6e3dc !important;
   padding: 1px 5px;
@@ -689,15 +884,57 @@ code,
 }
 
 .file-preview,
+.file-preview-holder,
 .file-preview table,
+.file-preview tbody,
 .file-preview tr,
 .file-preview td,
 .file-preview th,
 .file-preview .filename,
-.file-preview .file-size {
+.file-preview .file-size,
+table.file-preview,
+table.file-preview tbody tr,
+table.file-preview tbody tr:nth-child(odd),
+table.file-preview tbody tr:nth-child(2n),
+.dark .file-preview,
+.dark .file-preview-holder,
+.dark .file-preview table,
+.dark table.file-preview tbody tr,
+.dark table.file-preview tbody tr:nth-child(odd),
+.dark table.file-preview tbody tr:nth-child(2n),
+#vaniverse-file .file-preview,
+#vaniverse-file table.file-preview tbody tr {
   background: #f5f3ee !important;
+  background-color: #f5f3ee !important;
   color: #1f1e1b !important;
   border-color: #e6e3dc !important;
+}
+
+@media (prefers-color-scheme: dark) {
+  html, body, gradio-app, .gradio-container {
+    background: #faf9f6 !important;
+    color: #1f1e1b !important;
+    color-scheme: light !important;
+  }
+
+  code,
+  .md code,
+  .md :not(pre) > code,
+  .prose code,
+  #vaniverse-ingest-status code,
+  #vaniverse-index-status code {
+    background: #f0ede6 !important;
+    color: #1f1e1b !important;
+  }
+
+  table.file-preview tbody tr,
+  table.file-preview tbody tr:nth-child(odd),
+  table.file-preview tbody tr:nth-child(2n),
+  .file-preview,
+  .file-preview-holder {
+    background: #f5f3ee !important;
+    color: #1f1e1b !important;
+  }
 }
 
 footer {
@@ -1155,6 +1392,48 @@ button.vv-clear-btn:hover {
   color: var(--vv-muted) !important;
 }
 
+/* Optional BYOK + voice */
+#vaniverse-byok,
+#vaniverse-voice {
+  margin-top: 4px !important;
+  background: var(--vv-card) !important;
+  border: 1px solid var(--vv-hairline) !important;
+  border-radius: 14px !important;
+  box-shadow: none !important;
+  overflow: hidden !important;
+}
+
+#vaniverse-byok .label-wrap,
+#vaniverse-voice .label-wrap {
+  padding: 13px 16px !important;
+  color: var(--vv-muted) !important;
+  font-family: "Inter", "Noto Sans Telugu", ui-sans-serif, system-ui, sans-serif !important;
+  font-size: 13px !important;
+  font-weight: 500 !important;
+}
+
+#vaniverse-byok-body,
+#vaniverse-voice-body {
+  padding: 14px 16px 16px !important;
+  gap: 10px !important;
+  background: transparent !important;
+}
+
+#vaniverse-byok-body p,
+#vaniverse-voice-body p,
+#vaniverse-voice-status p {
+  margin: 0 !important;
+  font-size: 12.5px !important;
+  line-height: 1.55 !important;
+  color: var(--vv-muted) !important;
+}
+
+#vaniverse-groq-key input,
+#vaniverse-voice audio {
+  background: #ffffff !important;
+  color: #1f1e1b !important;
+}
+
 @media (max-width: 640px) {
   #vaniverse-shell {
     padding: 20px 14px 40px !important;
@@ -1202,7 +1481,8 @@ with gr.Blocks(title="VāṇiVerse — Reading Room") as demo:
         _setup_error = _provider_config_error(_ACTIVE_PROVIDER)
         if _setup_error:
             gr.Markdown(
-                f"**Setup needed:** {_setup_error}",
+                f"**Setup needed:** {_setup_error} You can also paste a personal "
+                "Groq key below for this session.",
                 elem_classes=["vv-notice"],
             )
 
@@ -1256,6 +1536,61 @@ with gr.Blocks(title="VāṇiVerse — Reading Room") as demo:
                 elem_id="vaniverse-ask",
             )
 
+        with gr.Accordion(
+            "Use your own Groq key",
+            open=False,
+            elem_id="vaniverse-byok",
+        ):
+            with gr.Column(elem_id="vaniverse-byok-body"):
+                gr.Markdown(
+                    "Optional. The key stays in this browser session and is sent "
+                    "only with your questions. Leave it empty to use the server "
+                    "`GROQ_API_KEY`."
+                )
+                groq_key = gr.Textbox(
+                    label="Groq API key",
+                    type="password",
+                    placeholder="gsk_…",
+                    elem_id="vaniverse-groq-key",
+                )
+
+        with gr.Accordion(
+            "Ask by voice",
+            open=False,
+            elem_id="vaniverse-voice",
+        ):
+            with gr.Column(elem_id="vaniverse-voice-body"):
+                if _asr_available():
+                    gr.Markdown(
+                        "Record or upload a short clip in Telugu or English. "
+                        "The transcript fills the question box so you can edit it "
+                        "before asking."
+                    )
+                else:
+                    gr.Markdown(
+                        "Voice input is available in the Linux Docker image "
+                        "(`tinyasr`). On this machine, type the question instead."
+                    )
+                voice_language = gr.Radio(
+                    choices=["Telugu", "English"],
+                    value="Telugu",
+                    label="Spoken language",
+                    elem_id="vaniverse-voice-lang",
+                )
+                voice_audio = gr.Audio(
+                    sources=["microphone", "upload"],
+                    type="filepath",
+                    format="wav",
+                    label="Voice question",
+                    elem_id="vaniverse-voice-audio",
+                )
+                transcribe_button = gr.Button(
+                    "Transcribe into the question box",
+                    variant="secondary",
+                    elem_id="vaniverse-transcribe-button",
+                )
+                voice_status = gr.Markdown(elem_id="vaniverse-voice-status")
+
         with gr.Row(elem_id="vaniverse-chip-row"):
             for example_query in _EXAMPLE_QUERIES:
                 example_chip = gr.Button(
@@ -1274,13 +1609,28 @@ with gr.Blocks(title="VāṇiVerse — Reading Room") as demo:
 
         ask_button.click(
             respond,
-            inputs=[question, chatbot, raw_history],
+            inputs=[question, chatbot, raw_history, groq_key],
             outputs=[question, chatbot, raw_history],
         )
         question.submit(
             respond,
-            inputs=[question, chatbot, raw_history],
+            inputs=[question, chatbot, raw_history, groq_key],
             outputs=[question, chatbot, raw_history],
+        )
+        transcribe_button.click(
+            transcribe_voice,
+            inputs=[voice_audio, voice_language, question],
+            outputs=[question, voice_status],
+        )
+        voice_audio.stop_recording(
+            transcribe_voice,
+            inputs=[voice_audio, voice_language, question],
+            outputs=[question, voice_status],
+        )
+        voice_audio.upload(
+            transcribe_voice,
+            inputs=[voice_audio, voice_language, question],
+            outputs=[question, voice_status],
         )
         clear_button.click(
             clear_chat,
@@ -1318,5 +1668,21 @@ with gr.Blocks(title="VāṇiVerse — Reading Room") as demo:
                 )
 
 
+def _launch_server() -> tuple[str, int]:
+    port = int(os.getenv("PORT") or os.getenv("GRADIO_SERVER_PORT") or "7860")
+    host = os.getenv("HOST") or os.getenv("GRADIO_SERVER_NAME") or "127.0.0.1"
+    if os.getenv("PORT") or os.getenv("GRADIO_SERVER_NAME"):
+        host = os.getenv("HOST") or os.getenv("GRADIO_SERVER_NAME") or "0.0.0.0"
+    return host, port
+
+
 if __name__ == "__main__":
-    demo.launch(theme=_THEME, css=_CSS, head=_HEAD)
+    host, port = _launch_server()
+    demo.queue()
+    demo.launch(
+        server_name=host,
+        server_port=port,
+        theme=_THEME,
+        css=_CSS,
+        head=_HEAD,
+    )
