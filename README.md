@@ -2,6 +2,13 @@
 
 Multilingual (Telugu, Romanized Telugu/Tenglish, English) RAG pipeline with hybrid retrieval, OCR fallback for legacy-font PDFs, and inline source citations.
 
+* **Reads messy PDFs cleanly:** Even if a book is scanned or uses old fonts that turn into gibberish, it converts the pages into clean, readable text automatically.
+* **Ask in your own style:** You can ask questions in **Telugu**, **English**, or **Tenglish** (Telugu typed in English letters like *"aathma ante emiti"*), and it finds the right answers inside the book.
+* **Doesn't make things up:** It only answers using what is actually written in your PDF, shows you the exact page it used, and says "not found" if the question isn't in the book.
+* **Fast & flexible:** It gives answers in just a few seconds using fast cloud AI (Groq), or you can run it completely privately on your own computer.
+
+Think of it like having a friend who has read the entire Telugu book, understands your English or Tenglish questions, and points to the exact page for every answer.
+
 ## Features
 
 - Clean Unicode extraction and automatic Tesseract OCR fallback (`300 DPI`, `tel`+`eng`) for scanned and legacy-font PDFs
