@@ -7,6 +7,8 @@ import spaces
 
 import hashlib
 import html
+import traceback
+from contextvars import ContextVar
 import logging
 import os
 import re
@@ -43,7 +45,7 @@ from core.exceptions import (
 from ingestion.chunker import chunk_document
 from ingestion.normalizer import detect_script, normalize
 from ingestion.parser import PIPELINE_VERSION, parse_document
-from reasoning.generator import Generator
+from reasoning.generator import Generator, redact_api_key
 from reasoning.prompter import build_no_result_prompt, build_prompt
 from reasoning.verify import verify_answer
 from retrieval.vector_store import VectorStore
@@ -64,7 +66,6 @@ _EXAMPLE_QUERIES = [
     "నేను ఎవరు?",
     "eruka ante emiti?",
     "What is awareness?",
-    "Who is the current Chief Minister of Andhra Pradesh?",
 ]
 
 _SNIPPET_CHARS = 420
@@ -104,7 +105,61 @@ def _provider_name() -> str:
     return (config.LLM_PROVIDER or "groq").lower()
 
 
-def _provider_config_error(provider: str) -> str | None:
+def _normalize_groq_key(value: str | None) -> str:
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _redact_data(value: Any, key: str) -> Any:
+    if not key:
+        return value
+    if isinstance(value, str):
+        return redact_api_key(value, key)
+    if isinstance(value, dict):
+        return {
+            _redact_data(k, key): _redact_data(v, key)
+            for k, v in value.items()
+        }
+    if isinstance(value, list):
+        return [_redact_data(item, key) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_redact_data(item, key) for item in value)
+    return value
+
+
+_REQUEST_KEY: ContextVar[str] = ContextVar("vaaniverse_request_key", default="")
+_PREVIOUS_LOG_FACTORY = logging.getLogRecordFactory()
+
+
+def _redacting_log_factory(*args: Any, **kwargs: Any) -> logging.LogRecord:
+    record = _PREVIOUS_LOG_FACTORY(*args, **kwargs)
+    key = _REQUEST_KEY.get()
+    if key:
+        try:
+            record.msg = redact_api_key(record.getMessage(), key)
+            record.args = ()
+            if record.exc_info:
+                record.exc_text = redact_api_key(
+                    logging.Formatter().formatException(record.exc_info), key
+                )
+                record.exc_info = None
+            if record.exc_text:
+                record.exc_text = redact_api_key(record.exc_text, key)
+            if record.stack_info:
+                record.stack_info = redact_api_key(record.stack_info, key)
+        except Exception:
+            record.msg = "Log message unavailable during a BYOK request."
+            record.args = ()
+            record.exc_info = None
+            record.exc_text = None
+    return record
+
+
+logging.setLogRecordFactory(_redacting_log_factory)
+
+
+def _provider_config_error(provider: str, groq_api_key: str | None = None) -> str | None:
+    if provider == "groq" and _normalize_groq_key(groq_api_key):
+        return None
     if provider == "groq" and not config.GROQ_CONFIGURED:
         return (
             "Groq is selected but `GROQ_API_KEY` is not configured. Add it as a "
@@ -164,20 +219,54 @@ def _finish(result: dict[str, Any], started: float) -> dict[str, Any]:
 
 
 @spaces.GPU(duration=60)
-def _run_rag(question: str, raw_history: list[dict]) -> dict[str, Any]:
+def _run_rag(
+    question: str,
+    raw_history: list[dict],
+    groq_api_key: str | None = None,
+) -> dict[str, Any]:
+    """Run one request, keeping any user-supplied key scoped to that request."""
+    key = _normalize_groq_key(groq_api_key)
+    if not key:
+        return _run_rag_request(question, raw_history)
+
+    token = _REQUEST_KEY.set(key)
+    started = time.perf_counter()
+    try:
+        result = _run_rag_request(question, raw_history, key)
+        return _redact_data(result, key)
+    except Exception as exc:
+        logger.error(
+            "BYOK request failed:\n%s",
+            redact_api_key(traceback.format_exc(), key),
+        )
+        result = _base_result(script="unknown", threshold=0.0, provider="groq")
+        result["answer"] = (
+            "**Request failed:** "
+            + html.escape(redact_api_key(exc, key))
+        )
+        return _finish(result, started)
+    finally:
+        _REQUEST_KEY.reset(token)
+
+
+def _run_rag_request(
+    question: str,
+    raw_history: list[dict],
+    byok_key: str = "",
+) -> dict[str, Any]:
     """Retrieve, prompt, generate, and optionally verify citations."""
     started = time.perf_counter()
     script = detect_script(question)
     normalized_query = normalize(question, transliterate=True)
     threshold = config.threshold_for_script(script)
-    provider_name = _provider_name()
+    provider_name = "groq" if byok_key else _provider_name()
     result = _base_result(
         script=script,
         threshold=threshold,
         provider=provider_name,
     )
 
-    config_error = _provider_config_error(provider_name)
+    config_error = _provider_config_error(provider_name, byok_key)
     if config_error:
         result["answer"] = f"**Configuration needed:** {config_error}"
         return _finish(result, started)
@@ -185,8 +274,8 @@ def _run_rag(question: str, raw_history: list[dict]) -> dict[str, Any]:
     store = _get_store()
     if store.total_vectors == 0:
         result["answer"] = (
-            "The reading room has no indexed passages yet. Open "
-            "**Add a PDF to the reading room** below and ingest a document first."
+            "The reading room has no indexed passages yet. Upload a PDF in the "
+            "sidebar and ingest a document first."
         )
         return _finish(result, started)
 
@@ -203,8 +292,11 @@ def _run_rag(question: str, raw_history: list[dict]) -> dict[str, Any]:
         )
         return _finish(result, started)
     except Exception as exc:
-        logger.exception("Retrieval failed")
-        result["answer"] = f"**Retrieval failed:** {html.escape(str(exc))}"
+        if byok_key:
+            logger.error("Retrieval failed:\n%s", redact_api_key(traceback.format_exc(), byok_key))
+        else:
+            logger.exception("Retrieval failed")
+        result["answer"] = f"**Retrieval failed:** {html.escape(redact_api_key(exc, byok_key))}"
         return _finish(result, started)
 
     generator = _get_generator()
@@ -217,13 +309,24 @@ def _run_rag(question: str, raw_history: list[dict]) -> dict[str, Any]:
             prompt = build_prompt(
                 normalized_query, chunks, script, history=raw_history
             )
-        response = generator.generate(prompt, provider=provider_name)
+        if byok_key:
+            response = generator.generate(
+                prompt, provider="groq", groq_api_key=byok_key
+            )
+        else:
+            response = generator.generate(prompt, provider=provider_name)
     except LLMInferenceError as exc:
-        result["answer"] = f"**LLM error:** {html.escape(exc.message)}"
+        safe_error = redact_api_key(exc.message, byok_key)
+        if byok_key:
+            logger.warning("BYOK generation failed: %s", safe_error)
+        result["answer"] = f"**LLM error:** {html.escape(safe_error)}"
         return _finish(result, started)
     except Exception as exc:
-        logger.exception("Generation failed")
-        result["answer"] = f"**Generation failed:** {html.escape(str(exc))}"
+        if byok_key:
+            logger.error("Generation failed:\n%s", redact_api_key(traceback.format_exc(), byok_key))
+        else:
+            logger.exception("Generation failed")
+        result["answer"] = f"**Generation failed:** {html.escape(redact_api_key(exc, byok_key))}"
         return _finish(result, started)
 
     verification = None
@@ -233,7 +336,10 @@ def _run_rag(question: str, raw_history: list[dict]) -> dict[str, Any]:
                 response.answer, [chunk.text for chunk in chunks]
             ).to_dict()
         except Exception as exc:  # pragma: no cover - defensive
-            logger.warning("Citation verification failed: %s", exc)
+            logger.warning(
+                "Citation verification failed: %s",
+                redact_api_key(exc, byok_key) if byok_key else exc,
+            )
 
     result.update(
         {
@@ -252,6 +358,7 @@ def _format_sources(sources: list[dict]) -> str:
     if not sources:
         return ""
 
+    pills: list[str] = []
     rows: list[str] = []
     for index, source in enumerate(sources, start=1):
         filename = html.escape(str(source.get("source", "unknown")))
@@ -266,6 +373,10 @@ def _format_sources(sources: list[dict]) -> str:
             snippet = snippet[:_SNIPPET_CHARS].rstrip() + "…"
         snippet_html = html.escape(snippet)
 
+        pills.append(
+            f'<span class="vv-pill vv-citation" title="Relevance score {score:.2f}">'
+            f"[{index}] {filename} &middot; p. {page}</span>"
+        )
         rows.append(
             "<p>"
             f"<b>[SOURCE {index}]</b> {filename} &middot; page {page} "
@@ -275,8 +386,9 @@ def _format_sources(sources: list[dict]) -> str:
         )
 
     return (
+        '<div class="vv-pills vv-citations">' + "".join(pills) + "</div>\n"
         "<details>\n"
-        f"<summary><b>Sources ({len(sources)})</b></summary>\n"
+        f"<summary><b>Source excerpts ({len(sources)})</b></summary>\n"
         + "\n".join(rows)
         + "\n</details>"
     )
@@ -290,9 +402,9 @@ def _format_meta_line(result: dict[str, Any]) -> str:
     latency_ms = float(result.get("latency_ms") or 0.0)
 
     parts = [
+        f"Chunks retrieved: {chunks}",
         f"Script: {script}",
         f"Model: {provider}/{model}",
-        f"Chunks retrieved: {chunks}",
         f"Latency: {latency_ms:.0f} ms",
     ]
 
@@ -305,7 +417,11 @@ def _format_meta_line(result: dict[str, Any]) -> str:
             invalid = len(verification.get("invalid_citations", []))
             parts.append(f"Citations: {flagged} flagged, {invalid} invalid")
 
-    return "*" + " · ".join(parts) + "*"
+    return (
+        '<div class="vv-pills vv-meta">'
+        + "".join(f'<span class="vv-pill">{html.escape(part)}</span>' for part in parts)
+        + "</div>"
+    )
 
 
 def _format_assistant_message(result: dict[str, Any]) -> str:
@@ -321,6 +437,7 @@ def respond(
     message: str,
     display_history: list[dict] | None,
     raw_history: list[dict] | None,
+    groq_api_key: str | None = None,
 ) -> tuple[str, list[dict], list[dict]]:
     """Handle one chat turn from the Gradio UI."""
     message = (message or "").strip()
@@ -330,8 +447,25 @@ def respond(
     if not message:
         return "", display_history, raw_history
 
+    key = _normalize_groq_key(groq_api_key)
+    if key:
+        token = _REQUEST_KEY.set(key)
+        try:
+            result = _redact_data(
+                _run_rag(message, raw_history, groq_api_key=key), key
+            )
+        except Exception as exc:
+            safe_error = redact_api_key(exc, key)
+            logger.error("BYOK request failed: %s", safe_error)
+            result = _base_result(script="unknown", threshold=0.0, provider="groq")
+            result["answer"] = f"**Request failed:** {html.escape(safe_error)}"
+        finally:
+            _REQUEST_KEY.reset(token)
+        message = redact_api_key(message, key)
+    else:
+        result = _run_rag(message, raw_history)
+
     display_history.append({"role": "user", "content": message})
-    result = _run_rag(message, raw_history)
     display_history.append(
         {"role": "assistant", "content": _format_assistant_message(result)}
     )
@@ -374,7 +508,7 @@ def _document_error_message(exc: DocumentParseError) -> str:
 
 
 def _ingest_failure(message: str) -> tuple[str, str]:
-    return f"**Ingestion failed:** {html.escape(message)}", _index_status_markdown()
+    return f"**Ingestion failed:** {html.escape(message)}", ""
 
 
 @spaces.GPU(duration=120)
@@ -494,25 +628,43 @@ def ingest_pdf(file_obj: Any) -> tuple[str, str]:
     if not file_path:
         return _ingest_failure("Choose a PDF file first.")
 
-    ok, message = _ingest_pdf_on_gpu(file_path)
+    try:
+        ok, message = _ingest_pdf_on_gpu(file_path)
+    except Exception as exc:
+        logger.exception("PDF ingestion failed")
+        return _ingest_failure(str(exc) or "The PDF could not be indexed.")
     if not ok:
         return _ingest_failure(message)
 
     # The GPU function runs in a forked ZeroGPU worker, so reload the
     # persisted index into this process for later queries and status labels.
-    store = _get_store()
     try:
+        store = _get_store()
         with _STORE_LOCK:
             store.load()
             store._bm25 = None
+        return message, _index_status_markdown()
     except Exception as exc:
         logger.exception("Failed to reload index after ingestion")
         return (
             f"{message} (Index reload warning: {html.escape(str(exc))})",
-            _index_status_markdown(),
+            "",
         )
 
-    return message, _index_status_markdown()
+
+def ingest_pdf_with_progress(file_obj: Any):
+    yield "**Indexing PDF…**", ""
+    try:
+        yield ingest_pdf(file_obj)
+    except Exception as exc:
+        logger.exception("PDF ingestion failed")
+        yield _ingest_failure(str(exc) or "The PDF could not be indexed.")
+
+
+def reset_upload_status(file_obj: Any) -> tuple[str, str]:
+    if file_obj:
+        return "PDF selected. Click **Ingest PDF** to index it.", ""
+    return "", ""
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -544,18 +696,18 @@ _THEME = gr.themes.Base(
     spacing_size=gr.themes.sizes.spacing_md,
     text_size=gr.themes.sizes.text_md,
 ).set(
-    body_background_fill="#faf9f6",
-    body_background_fill_dark="#faf9f6",
-    body_text_color="#1f1e1b",
-    body_text_color_dark="#1f1e1b",
-    body_text_color_subdued="#6f6a61",
-    body_text_color_subdued_dark="#6f6a61",
+    body_background_fill="#faf8f5",
+    body_background_fill_dark="#faf8f5",
+    body_text_color="#1f1d1a",
+    body_text_color_dark="#1f1d1a",
+    body_text_color_subdued="#6b655e",
+    body_text_color_subdued_dark="#6b655e",
     background_fill_primary="#ffffff",
     background_fill_primary_dark="#ffffff",
-    background_fill_secondary="#faf9f6",
-    background_fill_secondary_dark="#faf9f6",
-    border_color_primary="#e6e3dc",
-    border_color_primary_dark="#e6e3dc",
+    background_fill_secondary="#faf8f5",
+    background_fill_secondary_dark="#faf8f5",
+    border_color_primary="#e6e0d6",
+    border_color_primary_dark="#e6e0d6",
     border_color_accent="#c25934",
     border_color_accent_dark="#c25934",
     color_accent="#c25934",
@@ -569,8 +721,8 @@ _THEME = gr.themes.Base(
     link_text_color_visited_dark="#a94b2b",
     block_background_fill="#ffffff",
     block_background_fill_dark="#ffffff",
-    block_border_color="#e6e3dc",
-    block_border_color_dark="#e6e3dc",
+    block_border_color="#e6e0d6",
+    block_border_color_dark="#e6e0d6",
     block_border_width="1px",
     block_shadow="none",
     block_shadow_dark="none",
@@ -578,8 +730,8 @@ _THEME = gr.themes.Base(
     block_padding="16px",
     block_label_background_fill="transparent",
     block_label_background_fill_dark="transparent",
-    block_label_text_color="#6f6a61",
-    block_label_text_color_dark="#6f6a61",
+    block_label_text_color="#6b655e",
+    block_label_text_color_dark="#6b655e",
     block_label_border_width="0",
     block_label_border_width_dark="0",
     block_label_shadow="none",
@@ -587,16 +739,16 @@ _THEME = gr.themes.Base(
     input_background_fill_dark="#ffffff",
     input_background_fill_focus="#ffffff",
     input_background_fill_focus_dark="#ffffff",
-    input_border_color="#e6e3dc",
-    input_border_color_dark="#e6e3dc",
+    input_border_color="#e6e0d6",
+    input_border_color_dark="#e6e0d6",
     input_border_color_focus="#c25934",
     input_border_color_focus_dark="#c25934",
     input_border_width="1px",
     input_radius="12px",
     input_shadow="none",
     input_shadow_focus="0 0 0 3px rgba(194, 89, 52, 0.14)",
-    input_placeholder_color="#9a948a",
-    input_placeholder_color_dark="#9a948a",
+    input_placeholder_color="#6b655e",
+    input_placeholder_color_dark="#6b655e",
     button_primary_background_fill="#c25934",
     button_primary_background_fill_dark="#c25934",
     button_primary_background_fill_hover="#a94b2b",
@@ -617,10 +769,10 @@ _THEME = gr.themes.Base(
     button_secondary_background_fill_dark="#ffffff",
     button_secondary_background_fill_hover="#f4f1ea",
     button_secondary_background_fill_hover_dark="#f4f1ea",
-    button_secondary_border_color="#e6e3dc",
-    button_secondary_border_color_dark="#e6e3dc",
-    button_secondary_text_color="#1f1e1b",
-    button_secondary_text_color_dark="#1f1e1b",
+    button_secondary_border_color="#e6e0d6",
+    button_secondary_border_color_dark="#e6e0d6",
+    button_secondary_text_color="#1f1d1a",
+    button_secondary_text_color_dark="#1f1d1a",
     button_secondary_shadow="none",
     button_secondary_shadow_hover="none",
     button_secondary_shadow_active="none",
@@ -633,27 +785,29 @@ _THEME = gr.themes.Base(
     button_small_padding="6px 13px",
     button_small_text_size="12.5px",
     chatbot_text_size="15px",
-    accordion_text_color="#1f1e1b",
-    accordion_text_color_dark="#1f1e1b",
+    accordion_text_color="#1f1d1a",
+    accordion_text_color_dark="#1f1d1a",
     shadow_drop="none",
     shadow_drop_lg="none",
     shadow_inset="none",
     shadow_spread="0",
     panel_background_fill="#ffffff",
     panel_background_fill_dark="#ffffff",
-    panel_border_color="#e6e3dc",
-    panel_border_color_dark="#e6e3dc",
+    panel_border_color="#e6e0d6",
+    panel_border_color_dark="#e6e0d6",
     container_radius="18px",
 )
 
 _CSS = """
+@import url("https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Noto+Sans+Telugu:wght@400;500;600;700&display=swap");
+
 :root {
   color-scheme: light;
-  --vv-paper: #faf9f6;
+  --vv-paper: #faf8f5;
   --vv-card: #ffffff;
-  --vv-hairline: #e6e3dc;
-  --vv-ink: #1f1e1b;
-  --vv-muted: #6f6a61;
+  --vv-hairline: #e6e0d6;
+  --vv-ink: #1f1d1a;
+  --vv-muted: #6b655e;
   --vv-accent: #c25934;
   --vv-accent-hover: #a94b2b;
   --vv-accent-soft: #f6e9e2;
@@ -682,8 +836,8 @@ code,
 .prose code,
 .md code {
   background: #f0ede6 !important;
-  color: #1f1e1b !important;
-  border: 1px solid #e6e3dc !important;
+  color: #1f1d1a !important;
+  border: 1px solid #e6e0d6 !important;
   padding: 1px 5px;
   border-radius: 4px;
 }
@@ -696,8 +850,8 @@ code,
 .file-preview .filename,
 .file-preview .file-size {
   background: #f5f3ee !important;
-  color: #1f1e1b !important;
-  border-color: #e6e3dc !important;
+  color: #1f1d1a !important;
+  border-color: #e6e0d6 !important;
 }
 
 footer {
@@ -976,7 +1130,7 @@ footer {
 
 #vaniverse-question textarea::placeholder,
 #vaniverse-question input::placeholder {
-  color: #9a948a !important;
+  color: #6b655e !important;
 }
 
 #vaniverse-ask,
@@ -1031,7 +1185,7 @@ button.example-chip {
   font-weight: 500 !important;
   line-height: 1.35 !important;
   color: var(--vv-muted) !important;
-  background: rgba(31, 30, 27, 0.035) !important;
+  background: rgba(31, 29, 26, 0.035) !important;
   border: 1px solid var(--vv-hairline) !important;
   box-shadow: none !important;
   transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease !important;
@@ -1186,13 +1340,415 @@ button.vv-clear-btn:hover {
     flex-basis: 82px !important;
   }
 }
+
+/* Warm paper palette, locked to light mode */
+:root, :root.dark, html, body, body.dark, .dark, .gradio-container, .gradio-container.dark {
+  color-scheme: light !important;
+  --vv-paper: #faf8f5;
+  --vv-card: #ffffff;
+  --vv-hairline: #e6e0d6;
+  --vv-ink: #1f1d1a;
+  --vv-muted: #6b655e;
+  --vv-accent: #c25934;
+  --body-background-fill: #faf8f5 !important;
+  --body-text-color: #1f1d1a !important;
+  --body-text-color-subdued: #6b655e !important;
+  --background-fill-primary: #ffffff !important;
+  --background-fill-secondary: #faf8f5 !important;
+  --border-color-primary: #e6e0d6 !important;
+  --block-background-fill: #ffffff !important;
+  --block-border-color: #e6e0d6 !important;
+  --block-label-background-fill: #ffffff !important;
+  --block-label-text-color: #6b655e !important;
+  --block-title-text-color: #1f1d1a !important;
+  --block-info-text-color: #6b655e !important;
+  --input-background-fill: #ffffff !important;
+  --input-background-fill-focus: #ffffff !important;
+  --input-border-color: #e6e0d6 !important;
+  --input-placeholder-color: #6b655e !important;
+  --table-even-background-fill: #ffffff !important;
+  --table-odd-background-fill: #faf8f5 !important;
+  --table-row-focus: #f6e9e2 !important;
+  --code-background-fill: #f3efe8 !important;
+  --accordion-text-color: #1f1d1a !important;
+  --checkbox-label-background-fill: #ffffff !important;
+  --checkbox-label-text-color: #1f1d1a !important;
+}
+
+.gradio-container, .gradio-container button, .gradio-container input,
+.gradio-container textarea, .gradio-container select, .gradio-container .prose {
+  font-family: "Inter", "Noto Sans Telugu", ui-sans-serif, system-ui, sans-serif !important;
+}
+
+.gradio-container .prose,
+.gradio-container .prose :is(p, li, blockquote, h1, h2, h3, h4, td, th),
+.gradio-container .message,
+.gradio-container .message-row,
+.gradio-container textarea,
+.gradio-container input,
+.gradio-container select,
+.gradio-container .vv-pill,
+.gradio-container button.example-chip {
+  line-height: 1.65 !important;
+}
+
+.gradio-container :is(input:not([type="file"]):not([type="checkbox"]):not([type="radio"]), textarea, select),
+.gradio-container [role="combobox"],
+.gradio-container [role="listbox"],
+.gradio-container [role="option"],
+.gradio-container ul.options,
+.gradio-container ul.options li,
+.gradio-container .dropdown-arrow,
+.gradio-container .secondary-wrap {
+  background-color: #ffffff !important;
+  color: #1f1d1a !important;
+  border-color: #e6e0d6 !important;
+  color-scheme: light !important;
+}
+
+.gradio-container [role="option"]:hover,
+.gradio-container [role="option"][aria-selected="true"],
+.gradio-container ul.options li:hover,
+.gradio-container ul.options li.selected {
+  background-color: #f6e9e2 !important;
+  color: #1f1d1a !important;
+}
+
+.gradio-container input::placeholder,
+.gradio-container textarea::placeholder {
+  color: #6b655e !important;
+  opacity: 1 !important;
+}
+
+.gradio-container code:not(pre code),
+.gradio-container .prose code:not(pre code) {
+  display: inline !important;
+  margin: 0 !important;
+}
+
+.gradio-container code,
+.gradio-container .prose code {
+  background: #f3efe8 !important;
+  color: #1f1d1a !important;
+  border: 1px solid #e6e0d6 !important;
+  overflow-wrap: anywhere;
+}
+
+#vaniverse-file,
+#vaniverse-file .wrap,
+#vaniverse-file .file-wrap,
+#vaniverse-file .upload-container,
+#vaniverse-file .file-preview,
+#vaniverse-file .file-preview *,
+.gradio-container .file-preview,
+.gradio-container .file-preview :is(table, tbody, tr, td, th, a, span, div) {
+  background-color: #ffffff !important;
+  color: #1f1d1a !important;
+  border-color: #e6e0d6 !important;
+}
+
+#vaniverse-file {
+  border: 1px dashed #d8cfc2 !important;
+}
+#vaniverse-file svg {
+  color: #6b655e !important;
+}
+
+/* Two-column reading room */
+#vaniverse-shell {
+  max-width: 1280px !important;
+  padding: 20px 24px 20px !important;
+  gap: 16px !important;
+}
+
+#vaniverse-header, #vaniverse-footer, #vaniverse-chat-heading,
+#vaniverse-header .html-container, #vaniverse-footer .html-container,
+#vaniverse-chat-heading .html-container,
+#vaniverse-status-card .html-container {
+  background: transparent !important;
+  border: none !important;
+  padding: 0 !important;
+  box-shadow: none !important;
+}
+
+.vv-header {
+  align-items: center;
+  gap: 6px 14px;
+  padding-bottom: 14px;
+}
+.vv-title {
+  font-family: Georgia, "Times New Roman", serif;
+  font-size: 30px;
+  line-height: 1.3;
+}
+.vv-engine {
+  margin-left: auto;
+  padding: 4px 11px;
+  border: 1px solid var(--vv-hairline);
+  border-radius: 999px;
+  background: var(--vv-card);
+  color: var(--vv-muted);
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: nowrap;
+}
+
+#vaniverse-layout {
+  display: grid !important;
+  grid-template-columns: minmax(0, 30fr) minmax(0, 70fr) !important;
+  gap: 20px !important;
+  align-items: start !important;
+}
+#vaniverse-sidebar, #vaniverse-workspace {
+  width: 100% !important;
+  min-width: 0 !important;
+  padding: 0 !important;
+  background: transparent !important;
+  border: none !important;
+  box-shadow: none !important;
+  gap: 12px !important;
+}
+
+#vaniverse-upload {
+  margin: 0 !important;
+  padding: 16px !important;
+  gap: 10px !important;
+}
+#vaniverse-upload p {
+  margin: 0;
+  font-size: 13px;
+  color: var(--vv-muted);
+}
+#vaniverse-upload h3 {
+  margin: 0;
+  font-size: 16px;
+  color: var(--vv-ink);
+}
+#vaniverse-ingest-button,
+#vaniverse-ingest-button button {
+  width: 100% !important;
+  align-self: stretch !important;
+}
+
+#vaniverse-status-card {
+  background: var(--vv-card) !important;
+  border: 1px solid var(--vv-hairline) !important;
+  border-radius: 14px !important;
+  padding: 14px 16px !important;
+  gap: 8px !important;
+  overflow-wrap: anywhere;
+}
+#vaniverse-status-card .vv-section-label {
+  margin: 0;
+  color: var(--vv-muted);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: .08em;
+  text-transform: uppercase;
+}
+#vaniverse-index-status,
+#vaniverse-ingest-status {
+  padding: 0 !important;
+  background: transparent !important;
+  border: none !important;
+}
+#vaniverse-index-status:not(:has(p)),
+#vaniverse-ingest-status:not(:has(p)) {
+  display: none !important;
+}
+#vaniverse-index-status p,
+#vaniverse-ingest-status p {
+  font-size: 13px !important;
+  line-height: 1.65 !important;
+  overflow-wrap: anywhere;
+}
+
+#vaniverse-byok {
+  background: var(--vv-card) !important;
+  border: 1px solid var(--vv-hairline) !important;
+  border-radius: 14px !important;
+  overflow: hidden !important;
+}
+#vaniverse-byok .label-wrap {
+  display: flex !important;
+  justify-content: space-between !important;
+  align-items: center !important;
+  width: 100% !important;
+  gap: 8px !important;
+  text-align: left !important;
+  color: var(--vv-ink) !important;
+  background: var(--vv-card) !important;
+}
+#vaniverse-byok .form,
+#vaniverse-byok-key {
+  border: none !important;
+  box-shadow: none !important;
+  background: var(--vv-card) !important;
+}
+
+#vaniverse-byok-key {
+  padding: 4px 12px 12px !important;
+}
+
+#vaniverse-byok-key .info-text {
+  line-height: 1.65 !important;
+  color: var(--vv-muted) !important;
+}
+
+#vaniverse-toolbar {
+  margin: 0 !important;
+  justify-content: space-between !important;
+  min-height: 30px !important;
+}
+.vv-workspace-title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--vv-ink);
+}
+
+#vaniverse-chat {
+  height: 560px !important;
+  background: var(--vv-card) !important;
+  color: var(--vv-ink) !important;
+}
+#vaniverse-chat .placeholder,
+#vaniverse-chat .placeholder * {
+  color: var(--vv-muted) !important;
+  line-height: 1.65 !important;
+}
+#vaniverse-chat .message-row.bot-row {
+  width: 94% !important;
+  max-width: 94% !important;
+  background: #ffffff !important;
+}
+#vaniverse-chat .message,
+#vaniverse-chat .message-row {
+  overflow-wrap: anywhere;
+}
+
+#vaniverse-chat .vv-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 10px 0 0;
+}
+#vaniverse-chat .vv-meta {
+  padding-top: 10px;
+  border-top: 1px solid var(--vv-hairline);
+}
+#vaniverse-chat .vv-pill {
+  display: inline-block;
+  max-width: 100%;
+  padding: 2px 9px;
+  border: 1px solid var(--vv-hairline);
+  border-radius: 999px;
+  background: var(--vv-paper);
+  color: var(--vv-muted);
+  font-size: 11.5px;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+#vaniverse-chat .vv-citation {
+  background: #fbf0ea;
+  border-color: #efd9ce;
+  color: #934326;
+}
+#vaniverse-chat details p {
+  line-height: 1.65 !important;
+}
+
+#vaniverse-question {
+  min-width: 0 !important;
+}
+#vaniverse-question textarea,
+#vaniverse-question input {
+  background: #ffffff !important;
+  color: #1f1d1a !important;
+  line-height: 1.65 !important;
+}
+
+.vv-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--vv-hairline);
+  color: var(--vv-muted);
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: nowrap;
+}
+.vv-footer a {
+  color: #a94b2b !important;
+  text-decoration: none;
+}
+.vv-footer a:hover {
+  text-decoration: underline;
+}
+
+@media (max-width: 900px) {
+  #vaniverse-shell {
+    width: calc(100% + 40px) !important;
+    margin-left: -20px !important;
+    margin-right: -20px !important;
+    padding: 14px 12px !important;
+  }
+  #vaniverse-layout {
+    grid-template-columns: minmax(0, 1fr) !important;
+    gap: 16px !important;
+  }
+  .vv-engine {
+    margin-left: 0;
+  }
+  #vaniverse-chat {
+    height: 440px !important;
+  }
+  #vaniverse-question {
+    min-width: 0 !important;
+    flex: 1 1 0 !important;
+  }
+  .vv-footer, .vv-footer a, .vv-footer span {
+    gap: 8px;
+    font-size: 10.5px !important;
+  }
+}
 """
 
 _HEADER_HTML = """
 <header class="vv-header">
   <h1 class="vv-title">VāṇiVerse</h1>
-  <p class="vv-subtitle">Multilingual Telugu · Tenglish · English PDF Q&A</p>
+  <p class="vv-subtitle">Telugu &amp; English PDF RAG</p>
+  <span class="vv-engine">ZeroGPU • BGE-M3 + Groq</span>
 </header>
+"""
+
+_FOOTER_HTML = """
+<div class="vv-footer">
+  <a href="https://github.com/sohansourab/vaaniVerse" target="_blank" rel="noopener noreferrer">VāṇiVerse on GitHub</a>
+  <span>BYOK keys are used per request only.</span>
+</div>
+"""
+
+_HEAD += """
+<meta name="color-scheme" content="light">
+<script>
+(() => {
+  const forceLight = () => {
+    for (const el of [document.documentElement, document.body, ...document.querySelectorAll('.gradio-container.dark')]) {
+      if (el && el.classList.contains('dark')) el.classList.remove('dark');
+    }
+    document.documentElement.style.colorScheme = 'light';
+  };
+  forceLight();
+  new MutationObserver(forceLight).observe(document.documentElement, {
+    attributes: true,
+    attributeFilter: ['class'],
+    subtree: true
+  });
+})();
+</script>
 """
 
 with gr.Blocks(title="VāṇiVerse — Reading Room") as demo:
@@ -1202,84 +1758,145 @@ with gr.Blocks(title="VāṇiVerse — Reading Room") as demo:
         _setup_error = _provider_config_error(_ACTIVE_PROVIDER)
         if _setup_error:
             gr.Markdown(
-                f"**Setup needed:** {_setup_error}",
+                f"**Setup needed:** {_setup_error} You can also use your own Groq key.",
                 elem_classes=["vv-notice"],
             )
 
-        with gr.Row(elem_id="vaniverse-toolbar"):
-            index_status = gr.Markdown(
-                value=_index_status_markdown(),
-                scale=8,
-                min_width=200,
-                elem_id="vaniverse-index-status",
-            )
-            clear_button = gr.Button(
-                "Clear conversation",
-                variant="secondary",
-                size="sm",
-                scale=0,
-                min_width=0,
-                elem_classes=["vv-clear-btn"],
-            )
+        with gr.Row(elem_id="vaniverse-layout"):
+            with gr.Column(scale=3, min_width=0, elem_id="vaniverse-sidebar"):
+                with gr.Column(elem_id="vaniverse-upload"):
+                    gr.Markdown(
+                        "### Add a PDF\n\n"
+                        "Upload a text or scanned PDF. Scanned pages are read "
+                        "automatically with OCR."
+                    )
+                    upload = gr.File(
+                        label="PDF file",
+                        file_types=[".pdf"],
+                        type="filepath",
+                        height=160,
+                        elem_id="vaniverse-file",
+                    )
+                    ingest_button = gr.Button(
+                        "Ingest PDF",
+                        variant="secondary",
+                        elem_id="vaniverse-ingest-button",
+                    )
 
-        chatbot = gr.Chatbot(
-            label="Reading Room",
-            show_label=False,
-            layout="bubble",
-            height=480,
-            container=False,
-            feedback_options=None,
-            placeholder=(
-                "Ask a question in Telugu, Tenglish, or English — "
-                "or pick an example below."
-            ),
-            elem_id="vaniverse-chat",
-        )
-        raw_history = gr.State(value=[])
+                with gr.Column(elem_id="vaniverse-status-card"):
+                    gr.HTML('<p class="vv-section-label">Indexing status</p>')
+                    index_status = gr.Markdown(
+                        value=_index_status_markdown(),
+                        elem_id="vaniverse-index-status",
+                    )
+                    ingest_status = gr.Markdown(elem_id="vaniverse-ingest-status")
 
-        with gr.Row(elem_id="vaniverse-input-row"):
-            question = gr.Textbox(
-                show_label=False,
-                placeholder="Ask in Telugu, Tenglish, or English...",
-                lines=1,
-                max_lines=4,
-                scale=8,
-                min_width=200,
-                container=False,
-                elem_id="vaniverse-question",
-            )
-            ask_button = gr.Button(
-                "Ask",
-                variant="primary",
-                scale=1,
-                min_width=96,
-                elem_id="vaniverse-ask",
-            )
+                with gr.Accordion(
+                    "Use your own Groq key (BYOK)",
+                    open=False,
+                    elem_id="vaniverse-byok",
+                ):
+                    byok_key = gr.Textbox(
+                        label="Groq API key",
+                        type="password",
+                        placeholder="gsk_...",
+                        info=(
+                            "Your key is used per request only and is not saved. "
+                            "Leave blank to use the server key."
+                        ),
+                        value="",
+                        buttons=[],
+                        html_attributes={"autocomplete": "off"},
+                        elem_id="vaniverse-byok-key",
+                    )
 
-        with gr.Row(elem_id="vaniverse-chip-row"):
-            for example_query in _EXAMPLE_QUERIES:
-                example_chip = gr.Button(
-                    example_query,
-                    variant="secondary",
-                    size="sm",
-                    scale=0,
-                    min_width=0,
-                    elem_classes=["example-chip"],
+            with gr.Column(scale=7, min_width=0, elem_id="vaniverse-workspace"):
+                with gr.Row(elem_id="vaniverse-toolbar"):
+                    gr.HTML(
+                        '<p class="vv-workspace-title">Reading room</p>',
+                        elem_id="vaniverse-chat-heading",
+                    )
+                    clear_button = gr.Button(
+                        "Clear conversation",
+                        variant="secondary",
+                        size="sm",
+                        scale=0,
+                        min_width=0,
+                        elem_classes=["vv-clear-btn"],
+                    )
+
+                chatbot = gr.Chatbot(
+                    label="Reading Room",
+                    show_label=False,
+                    layout="bubble",
+                    height=560,
+                    container=False,
+                    feedback_options=None,
+                    placeholder=(
+                        "**Welcome to VāṇiVerse**\n\n"
+                        "Ask a question about your documents in Telugu, Tenglish, "
+                        "or English. Upload a PDF or choose a starter question below."
+                    ),
+                    elem_id="vaniverse-chat",
                 )
-                example_chip.click(
-                    lambda value=example_query: value,
-                    inputs=None,
-                    outputs=question,
-                )
+                raw_history = gr.State(value=[])
+
+                with gr.Row(elem_id="vaniverse-chip-row"):
+                    starter_chips = []
+                    for language, example_query in zip(
+                        ("తెలుగు", "Tenglish", "English"), _EXAMPLE_QUERIES
+                    ):
+                        starter_chips.append(
+                            (
+                                gr.Button(
+                                    f"{language}: {example_query}",
+                                    variant="secondary",
+                                    size="sm",
+                                    scale=0,
+                                    min_width=0,
+                                    elem_classes=["example-chip"],
+                                ),
+                                example_query,
+                            )
+                        )
+
+                with gr.Row(elem_id="vaniverse-input-row"):
+                    question = gr.Textbox(
+                        show_label=False,
+                        placeholder="Ask in Telugu, Tenglish, or English...",
+                        lines=1,
+                        max_lines=4,
+                        scale=8,
+                        min_width=0,
+                        container=False,
+                        elem_id="vaniverse-question",
+                    )
+                    ask_button = gr.Button(
+                        "Ask",
+                        variant="primary",
+                        scale=1,
+                        min_width=96,
+                        elem_id="vaniverse-ask",
+                    )
+
+                for example_chip, example_query in starter_chips:
+                    example_chip.click(
+                        lambda value=example_query: value,
+                        inputs=None,
+                        outputs=question,
+                        api_visibility="private",
+                    )
+
+        gr.HTML(_FOOTER_HTML, elem_id="vaniverse-footer")
 
         ask_button.click(
             respond,
-            inputs=[question, chatbot, raw_history],
+            inputs=[question, chatbot, raw_history, byok_key],
             outputs=[question, chatbot, raw_history],
         )
         question.submit(
             respond,
-            inputs=[question, chatbot, raw_history],
+            inputs=[question, chatbot, raw_history, byok_key],
             outputs=[question, chatbot, raw_history],
         )
         clear_button.click(
@@ -1287,35 +1904,18 @@ with gr.Blocks(title="VāṇiVerse — Reading Room") as demo:
             inputs=None,
             outputs=[chatbot, raw_history, question],
         )
-
-        with gr.Accordion(
-            "Add a PDF to the reading room",
-            open=False,
-            elem_id="vaniverse-upload",
-        ):
-            with gr.Column(elem_id="vaniverse-upload-body"):
-                gr.Markdown(
-                    "Upload a PDF to ingest it with the existing pipeline: clean "
-                    "Unicode extraction and automatic Tesseract OCR fallback at "
-                    "300 DPI for scanned or legacy-font pages."
-                )
-                upload = gr.File(
-                    label="PDF file",
-                    file_types=[".pdf"],
-                    type="filepath",
-                    elem_id="vaniverse-file",
-                )
-                ingest_button = gr.Button(
-                    "Ingest PDF",
-                    variant="secondary",
-                    elem_id="vaniverse-ingest-button",
-                )
-                ingest_status = gr.Markdown(elem_id="vaniverse-ingest-status")
-                ingest_button.click(
-                    ingest_pdf,
-                    inputs=[upload],
-                    outputs=[ingest_status, index_status],
-                )
+        upload.change(
+            reset_upload_status,
+            inputs=[upload],
+            outputs=[ingest_status, index_status],
+            show_progress="hidden",
+        )
+        ingest_button.click(
+            ingest_pdf_with_progress,
+            inputs=[upload],
+            outputs=[ingest_status, index_status],
+            show_progress="hidden",
+        )
 
 
 if __name__ == "__main__":
