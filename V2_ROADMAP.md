@@ -1,6 +1,6 @@
 # VāṇiVerse v2 Roadmap
 
-V2 is developed on the `v2` branch, based on `main` at `9a36cff`. The existing Gradio deployment in root `app.py`, the legacy API in `api/main.py`, and the Streamlit UI in `frontend/app.py` remain unchanged. V2 runs locally first.
+V2 is the main application on the `main` branch. The legacy API in `api/main.py` and the Streamlit UI in `frontend/app.py` remain available. V2 runs locally first.
 
 ## Phase 1 — Private Document Workspaces & Document Management
 
