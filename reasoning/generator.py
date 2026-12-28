@@ -6,6 +6,8 @@ import re
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
+from html import escape
+from urllib.parse import quote
 
 import httpx
 from groq import Groq
@@ -183,6 +185,24 @@ def _is_transient_error(exc: BaseException) -> bool:
     return any(marker in message for marker in transient_markers)
 
 
+def redact_api_key(value: object, api_key: str | None) -> str:
+    """Remove a request-specific API key from text before logging or display."""
+    text = str(value)
+    if not api_key:
+        return text
+
+    variants = {
+        api_key,
+        escape(api_key),
+        quote(api_key, safe=""),
+        repr(api_key)[1:-1],
+    }
+    for variant in sorted(variants, key=len, reverse=True):
+        if variant:
+            text = text.replace(variant, "[REDACTED]")
+    return text
+
+
 def _log_provider_failure(
     *,
     provider: str,
@@ -191,6 +211,7 @@ def _log_provider_failure(
     max_attempts: int,
     exc: BaseException,
     final: bool,
+    api_key: str | None = None,
 ) -> None:
     logger_method = logger.error if final else logger.warning
     logger_method(
@@ -203,7 +224,7 @@ def _log_provider_failure(
         max_attempts,
         _error_type(exc),
         _is_transient_error(exc),
-        str(exc)[:200],
+        redact_api_key(exc, api_key)[:200],
     )
 
 
@@ -580,7 +601,16 @@ class GroqProvider(LLMProvider):
             LLMInferenceError: If the key is missing, on API error/timeout, or on
                 an empty response.
         """
-        client = self._ensure_client()
+        try:
+            client = self._ensure_client()
+        except LLMInferenceError:
+            raise
+        except Exception as exc:
+            raise LLMInferenceError(
+                "Groq client initialization failed: "
+                + redact_api_key(exc, self._api_key)[:200],
+                details={"provider": self.name},
+            ) from None
 
         messages = []
         if system_prompt:
@@ -616,6 +646,7 @@ class GroqProvider(LLMProvider):
                     max_attempts=max_attempts,
                     exc=exc,
                     final=is_final,
+                    api_key=self._api_key,
                 )
                 if not is_final:
                     delay = _backoff_delay_s(attempt, retry_backoff_s)
@@ -626,17 +657,18 @@ class GroqProvider(LLMProvider):
                 # revoked key, a rate limit. A bare "Groq API call failed." tells
                 # the operator nothing, and is what a dead default model looks
                 # like from outside.
+                safe_error = redact_api_key(exc, self._api_key)
                 raise LLMInferenceError(
-                    f"Groq API call failed for model '{self._model}': {str(exc)[:200]}",
+                    f"Groq API call failed for model '{self._model}': {safe_error[:200]}",
                     details={
                         "provider": self.name,
                         "model": self._model,
                         "attempts": attempt,
                         "max_attempts": max_attempts,
                         "error_type": _error_type(exc),
-                        "error": str(exc),
+                        "error": safe_error,
                     },
-                ) from exc
+                ) from (None if self._api_key and safe_error != str(exc) else exc)
 
         choice = response.choices[0]
         answer = _strip_reasoning_tags(choice.message.content or "")
@@ -792,6 +824,8 @@ class Generator:
         self,
         package:  PromptPackage,
         provider: str | None = None,
+        *,
+        groq_api_key: str | None = None,
     ) -> GeneratedResponse:
         """
         Generates an answer for `package` using the selected provider.
@@ -804,7 +838,12 @@ class Generator:
         Returns:
             GeneratedResponse (includes the `provider` that was used).
         """
-        active = self.get_provider(provider)
+        request_key = (groq_api_key or "").strip()
+        if request_key:
+            # Request-scoped provider: never store the user's key in the shared cache.
+            active: LLMProvider = GroqProvider(api_key=request_key)
+        else:
+            active = self.get_provider(provider)
         raw_output = active.generate(
             package.user_prompt,
             system_prompt=package.system_prompt,
