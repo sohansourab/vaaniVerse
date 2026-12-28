@@ -1,0 +1,13 @@
+**
+!backend/__init__.py
+!backend/main.py
+!backend/requirements.txt
+!core/
+!ingestion/
+!retrieval/
+!reasoning/
+!data/vectors/vaaniverse_meta.json
+**/__pycache__/
+**/*.pyc
+**/.env
+**/.env.*

@@ -7,8 +7,13 @@ from typing import Any
 
 import faiss
 import numpy as np
-from qdrant_client import QdrantClient
-from qdrant_client.http import models as qdrant_models
+try:
+    from qdrant_client import QdrantClient
+    from qdrant_client.http import models as qdrant_models
+except ImportError:
+    # The slim deployment uses FAISS; Qdrant remains available when installed.
+    QdrantClient = None
+    qdrant_models = None
 
 from core.config import (
     EMBEDDING_DEVICE,
@@ -471,6 +476,10 @@ class QdrantVectorStore:
         collection:     str = QDRANT_COLLECTION,
         embedding_dim:  int = EMBEDDING_DIM,
     ):
+        if QdrantClient is None:
+            raise VectorStoreError(
+                "Qdrant requires the qdrant-client package. Install it or use VECTOR_BACKEND=faiss."
+            )
         self.collection    = collection
         self.embedding_dim = embedding_dim
         timeout = _resolve_qdrant_timeout()

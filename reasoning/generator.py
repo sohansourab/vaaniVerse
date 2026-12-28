@@ -191,8 +191,12 @@ def _log_provider_failure(
     max_attempts: int,
     exc: BaseException,
     final: bool,
+    secret: str = "",
 ) -> None:
     logger_method = logger.error if final else logger.warning
+    error_text = str(exc)
+    if secret:
+        error_text = error_text.replace(secret, "***")
     logger_method(
         "%s LLM request failed: provider=%s model=%s attempt=%d/%d "
         "error_type=%s transient=%s error=%s",
@@ -203,7 +207,7 @@ def _log_provider_failure(
         max_attempts,
         _error_type(exc),
         _is_transient_error(exc),
-        str(exc)[:200],
+        error_text[:200],
     )
 
 
@@ -616,6 +620,7 @@ class GroqProvider(LLMProvider):
                     max_attempts=max_attempts,
                     exc=exc,
                     final=is_final,
+                    secret=self._api_key,
                 )
                 if not is_final:
                     delay = _backoff_delay_s(attempt, retry_backoff_s)
@@ -627,14 +632,15 @@ class GroqProvider(LLMProvider):
                 # the operator nothing, and is what a dead default model looks
                 # like from outside.
                 raise LLMInferenceError(
-                    f"Groq API call failed for model '{self._model}': {str(exc)[:200]}",
+                    f"Groq API call failed for model '{self._model}': "
+                    f"{(str(exc).replace(self._api_key, '***') if self._api_key else str(exc))[:200]}",
                     details={
                         "provider": self.name,
                         "model": self._model,
                         "attempts": attempt,
                         "max_attempts": max_attempts,
                         "error_type": _error_type(exc),
-                        "error": str(exc),
+                        "error": str(exc).replace(self._api_key, "***") if self._api_key else str(exc),
                     },
                 ) from exc
 
