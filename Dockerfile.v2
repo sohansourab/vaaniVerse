@@ -1,0 +1,57 @@
+FROM node:22-bookworm-slim AS frontend
+WORKDIR /build
+COPY frontend-v2/package.json frontend-v2/package-lock.json ./
+RUN npm ci
+COPY frontend-v2/ ./
+RUN npm run build
+
+FROM python:3.12-slim AS builder
+ENV PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends build-essential \
+    && rm -rf /var/lib/apt/lists/*
+RUN python -m venv /opt/venv
+ENV PATH="/opt/venv/bin:$PATH"
+WORKDIR /build
+COPY requirements-v2.txt ./
+ARG TORCH_INDEX_URL=https://download.pytorch.org/whl/cpu
+RUN pip install torch --index-url "${TORCH_INDEX_URL}" \
+    && pip install -r requirements-v2.txt
+
+FROM python:3.12-slim AS runtime
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+       libgomp1 ffmpeg tesseract-ocr tesseract-ocr-tel tesseract-ocr-eng tesseract-ocr-osd \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --create-home --uid 10001 appuser
+
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUTF8=1 \
+    PATH="/opt/venv/bin:$PATH" \
+    HOME=/home/appuser \
+    HF_HOME=/home/appuser/.cache/huggingface \
+    HF_HUB_OFFLINE=1 \
+    TRANSFORMERS_OFFLINE=1 \
+    EMBEDDING_DEVICE=cpu \
+    VAANIVERSE_WORKSPACES_DIR=/app/workspaces
+
+COPY --from=builder /opt/venv /opt/venv
+WORKDIR /app
+COPY backend/ backend/
+COPY core/ core/
+COPY ingestion/ ingestion/
+COPY retrieval/ retrieval/
+COPY reasoning/ reasoning/
+COPY scripts/__init__.py scripts/deploy_v2.py scripts/
+COPY --from=frontend /build/dist/ frontend-v2/dist/
+
+RUN mkdir -p /app/workspaces /app/data/tinyasr /home/appuser/.cache/huggingface \
+    && chown -R appuser:appuser /app /home/appuser
+USER appuser
+
+EXPOSE 8000
+HEALTHCHECK --interval=30s --timeout=5s --start-period=30m --retries=3 \
+    CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/', timeout=3)"
+CMD ["python", "scripts/deploy_v2.py", "container"]

@@ -123,13 +123,21 @@ See the [v2 guide](frontend-v2/README.md) for more settings and API details.
 
 ## Deployment
 
-V2 currently runs as a single-user local application. The options below are possible deployment approaches; the existing `Dockerfile` builds and starts the legacy API in `api/main.py`.
+V2 can be deployed with Docker Compose or run as a native production server. See the [v2 deployment guide](docs/DEPLOY-V2.md) for setup, private HTTPS access through Tailscale, and backups.
+
+```bash
+python scripts/deploy_v2.py docker
+# Or, on a computer without Docker:
+python scripts/deploy_v2.py native --build
+```
+
+V2 is a single-user application. The original `Dockerfile` builds and starts the legacy API in `api/main.py`.
 
 | Approach | Best for | Considerations |
 | --- | --- | --- |
 | Local production build | Personal use on one computer | Works today with the quickstart above |
 | Home server with Tailscale | Private access from your other devices | Keeps documents and models on your hardware; requires HTTPS access for microphone use on remote origins |
-| Docker Compose with Ollama | Self-hosting on a VPS, GPU server, or NAS | Needs a new v2 container image and persistent volumes |
+| Docker Compose with Ollama | Self-hosting on a VPS, GPU server, or NAS | Uses persistent volumes for documents and models |
 | CPU container with Groq | Lower-cost online demo | Needs user accounts or another access-control layer; questions and retrieved passages are sent to Groq |
 | Desktop app with Tauri or Electron | Offline installation by nontechnical users | Needs packaging for Python, the frontend, and model downloads |
 
