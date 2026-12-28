@@ -1,0 +1,52 @@
+name: vaaniverse-v2
+
+services:
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile.v2
+    image: vaaniverse-v2:local
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 30s
+    ports:
+      - "127.0.0.1:${VAANIVERSE_PORT:-8080}:8000"
+    environment:
+      VANIVERSE_API_KEY: ${VANIVERSE_API_KEY:?Run python scripts/deploy_v2.py init to create deployment settings}
+      VAANIVERSE_PUBLIC_HOST: ${VAANIVERSE_PUBLIC_HOST:-}
+      OLLAMA_BASE_URL: http://ollama:11434
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen3.5:4b}
+      LLM_PROVIDER: ollama
+      VAANIVERSE_WORKSPACES_DIR: /app/workspaces
+      VAANIVERSE_DOWNLOAD_MODELS: ${VAANIVERSE_DOWNLOAD_MODELS:-true}
+      V2_QUERY_EXPANSION: ${V2_QUERY_EXPANSION:-llm}
+      HF_HUB_OFFLINE: "1"
+      TRANSFORMERS_OFFLINE: "1"
+      EMBEDDING_DEVICE: cpu
+    volumes:
+      - workspaces:/app/workspaces
+      - embeddings:/home/appuser/.cache/huggingface
+      - tinyasr:/app/data/tinyasr
+    depends_on:
+      ollama:
+        condition: service_healthy
+
+  ollama:
+    image: ollama/ollama:latest
+    restart: unless-stopped
+    environment:
+      OLLAMA_HOST: 0.0.0.0:11434
+    volumes:
+      - ollama:/root/.ollama
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+
+volumes:
+  workspaces:
+  embeddings:
+  tinyasr:
+  ollama:

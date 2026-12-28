@@ -29,5 +29,10 @@ summary.md
 
 # V2 local workspaces and frontend builds
 /workspaces/
+/workspaces-backup/
 **/node_modules/
 **/dist/
+
+# Private deployment settings and frontend cache
+/.env.deploy
+**/.vite/
