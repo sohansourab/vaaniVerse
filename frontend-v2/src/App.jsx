@@ -1,6 +1,8 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { delay, request, setServerKey, uploadFiles } from "./api.js";
 import SourceDrawer from "./SourceDrawer.jsx";
+import ModelPull from "./ModelPull.jsx";
+import VoiceInput from "./VoiceInput.jsx";
 
 const STARTERS = [
   { label: "తెలుగు", text: "ఈ పత్రంలోని ముఖ్యమైన విషయాలు ఏమిటి?", lang: "te" },
@@ -109,6 +111,8 @@ export default function App() {
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [needsAuth, setNeedsAuth] = useState(false);
   const [authInput, setAuthInput] = useState("");
+  const [authVersion, setAuthVersion] = useState(0);
+  const [voiceActive, setVoiceActive] = useState(false);
 
   const fileInput = useRef(null);
   const composer = useRef(null);
@@ -142,6 +146,7 @@ export default function App() {
       setOllama(status);
       setModel((current) => {
         if (current && status.models.includes(current)) return current;
+        if (status.models.includes(status.active_model)) return status.active_model;
         if (status.models.includes(status.default_model)) return status.default_model;
         return status.models[0] || "";
       });
@@ -353,7 +358,7 @@ export default function App() {
 
   async function send(text = draft) {
     const question = text.trim();
-    if (!question || !activeId || !selected.length || !begin("asking")) return;
+    if (!question || !activeId || !selected.length || voiceActive || !begin("asking")) return;
 
     // Carry forward only exchanges grounded entirely in the current selection.
     const allowed = new Set(selected);
@@ -430,11 +435,12 @@ export default function App() {
     setServerKey(authInput);
     setAuthInput("");
     setError("");
+    setAuthVersion((v) => v + 1);
     await loadWorkspaces();
     await refreshOllama();
   }
 
-  const canAsk = Boolean(activeId && selected.length && !busy);
+  const canAsk = Boolean(activeId && selected.length && !busy && !voiceActive);
 
   return (
     <div className={`app ${drawerOpen ? "with-drawer" : ""}`}>
@@ -560,18 +566,23 @@ export default function App() {
               <Icon name="refresh" size={15} />
             </button>
           </div>
-          <div className="status">
-            <span className={`dot ${ollama?.reachable ? "online" : ""}`} />
-            {ollama === null ? "Checking Ollama…" : ollama.reachable ? "Ollama connected" : "Ollama offline"}
+          <div className="status" title={ollama?.base_url || undefined}>
+            <span className={`dot ${(ollama?.available ?? ollama?.reachable) ? "online" : ""}`} />
+            {ollama === null ? "Checking Ollama…" : (ollama.available ?? ollama.reachable) ? "Ollama connected" : "Ollama offline"}
           </div>
           <select aria-label="Ollama model" value={model} onChange={(e) => setModel(e.target.value)}
             disabled={!ollama?.models.length || !!busy}>
             {!ollama?.models.length && <option value="">No local models detected</option>}
             {ollama?.models.map((name) => <option key={name} value={name}>{name}</option>)}
           </select>
-          <button className="secondary full" disabled title="Model downloads will be added in Phase 4">
-            Download model · coming soon
-          </button>
+          <ModelPull
+            available={Boolean(ollama?.available ?? ollama?.reachable)}
+            onError={(err) => { if (err.status === 401) setNeedsAuth(true); }}
+            onComplete={async (downloaded) => {
+              await refreshOllama();
+              setModel((current) => current || downloaded);
+            }}
+          />
           <details className="byok">
             <summary>Optional Groq fallback</summary>
             <label htmlFor="groq-key">Groq API key</label>
@@ -743,10 +754,17 @@ export default function App() {
                 <span className="keyboard-hint"> · Enter to send, Shift + Enter for a new line</span>
               </span>
               <div className="composer-buttons">
-                <button type="button" className="icon-button" disabled
-                  aria-label="Voice input coming soon" title="Offline voice input will be added in Phase 4">
-                  <Icon name="mic" size={19} />
-                </button>
+                <VoiceInput
+                  key={activeId}
+                  disabled={!!busy}
+                  authVersion={authVersion}
+                  onActivity={setVoiceActive}
+                  onAuthError={() => setNeedsAuth(true)}
+                  onTranscript={(text) => {
+                    setDraft((current) => (current.trim() ? `${current.trimEnd()} ${text}` : text).slice(0, 1000));
+                    composer.current?.focus();
+                  }}
+                />
                 <button type="submit" className="send" aria-label="Send question" disabled={!canAsk || !draft.trim()}>
                   <Icon name="send" size={19} />
                 </button>
