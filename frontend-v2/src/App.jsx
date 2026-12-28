@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { delay, request, setServerKey, uploadFiles } from "./api.js";
+import SourceDrawer from "./SourceDrawer.jsx";
 
 const STARTERS = [
   { label: "తెలుగు", text: "ఈ పత్రంలోని ముఖ్యమైన విషయాలు ఏమిటి?", lang: "te" },
@@ -104,6 +105,7 @@ export default function App() {
   const [groqKey, setGroqKey] = useState("");
   const [source, setSource] = useState(null);
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const [drawerVisited, setDrawerVisited] = useState(false);
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [needsAuth, setNeedsAuth] = useState(false);
   const [authInput, setAuthInput] = useState("");
@@ -319,9 +321,34 @@ export default function App() {
   }
 
   function openSource(item) {
-    setSource(item);
+    if (busyRef.current && busy === "saving") return;
+    setSource({ ...item, openId: crypto.randomUUID() });
     setDrawerOpen(true);
+    setDrawerVisited(true);
     setSidebarOpen(false);
+  }
+
+  const reportDrawerError = useCallback((err) => {
+    if (err.status === 401) setNeedsAuth(true);
+  }, []);
+
+  function pageSaved(result) {
+    setDocuments((list) => list.map((d) => d.id === result.doc_id ? result.document : d));
+    const mark = (s) => (
+      s && s.doc_id === result.doc_id && s.page_number === result.page_number
+        ? { ...s, outdated: true }
+        : s
+    );
+    setMessages((list) => list.map((m) => {
+      if (m.role !== "assistant") return m;
+      const affected = m.doc_ids?.includes(result.doc_id);
+      return {
+        ...m,
+        sources: (m.sources || []).map(mark),
+        outdated: m.outdated || affected,
+      };
+    }));
+    setSource((current) => mark(current));
   }
 
   async function send(text = draft) {
@@ -337,6 +364,7 @@ export default function App() {
       if (
         user.role === "user" &&
         assistant.role === "assistant" &&
+        !assistant.outdated &&
         assistant.doc_ids?.length &&
         assistant.doc_ids.every((id) => allowed.has(id))
       ) {
@@ -503,6 +531,13 @@ export default function App() {
                           </span>
                         </span>
                       </label>
+                      <button className="icon-button" disabled={!!busy}
+                        aria-label={`Review ${doc.filename}`} title={`View and review ${doc.filename}`}
+                        onClick={() => openSource({
+                          doc_id: doc.id, source: doc.filename, page_number: 1, initialTab: "review",
+                        })}>
+                        <Icon name="file" size={16} />
+                      </button>
                       <button className="icon-button delete" disabled={!!busy}
                         aria-label={`Delete ${doc.filename}`} title={`Delete ${doc.filename}`}
                         onClick={() => deleteDocument(doc)}>
@@ -571,7 +606,8 @@ export default function App() {
               <button className="secondary small" disabled={!!busy} onClick={newConversation}>New chat</button>
             )}
             <button className="icon-button bordered" aria-label={drawerOpen ? "Hide source panel" : "Show source panel"}
-              aria-expanded={drawerOpen} onClick={() => setDrawerOpen((v) => !v)}>
+              aria-expanded={drawerOpen} disabled={busy === "saving"}
+              onClick={() => { setDrawerVisited(true); setDrawerOpen((v) => !v); }}>
               <Icon name="panel" />
             </button>
           </div>
@@ -661,6 +697,9 @@ export default function App() {
                             ))}
                           </div>
                         )}
+                        {message.outdated && (
+                          <p className="viewer-note">A document used for this answer has since been edited. Ask again to use the updated text.</p>
+                        )}
                         <div className="metadata">
                           <span>{SCRIPT_LABELS[message.script] || message.script}</span>
                           <span>{message.count} {message.count === 1 ? "chunk" : "chunks"} retrieved</span>
@@ -717,30 +756,21 @@ export default function App() {
         </div>
       </main>
 
-      {drawerOpen && (
-        <aside className="drawer" aria-label="Source viewer">
-          <div className="drawer-header">
-            <h2>Source passage</h2>
-            <button className="icon-button" aria-label="Close source panel" onClick={() => setDrawerOpen(false)}>
-              <Icon name="close" />
-            </button>
-          </div>
-          {source ? (
-            <div className="drawer-content">
-              <div className="source-title"><Icon name="file" size={20} /><strong>{source.source}</strong></div>
-              <div className="metadata">
-                <span>Page {source.page_number}</span>
-                {source.number && <span>Source {source.number}</span>}
-              </div>
-              <blockquote className="passage"><mark>{source.text}</mark></blockquote>
-            </div>
-          ) : (
-            <div className="drawer-empty">
-              <Icon name="book" size={28} />
-              <p>Select a citation in an answer to read its supporting passage.</p>
-            </div>
-          )}
-        </aside>
+      {(drawerOpen || drawerVisited) && (
+        <div className="drawer-shell" hidden={!drawerOpen}>
+          <SourceDrawer
+            key={activeId}
+            wid={activeId}
+            documents={documents}
+            source={source}
+            onClose={() => setDrawerOpen(false)}
+            onError={reportDrawerError}
+            onSaved={pageSaved}
+            beginSave={() => begin("saving")}
+            endSave={finish}
+            busy={busy}
+          />
+        </div>
       )}
     </div>
   );
