@@ -19,6 +19,7 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
 from starlette.concurrency import run_in_threadpool
 
 from backend.workspaces import WorkspaceError, WorkspaceManager
+from retrieval.query_expansion import expansion_mode
 from core import security
 from core.config import (
     BASE_DIR,
@@ -76,6 +77,7 @@ class AskRequest(BaseModel):
     model: str | None = Field(default=None, min_length=1, max_length=200)
     groq_api_key: SecretStr | None = Field(default=None, repr=False, exclude=True)
     top_k: int = Field(default=TOP_K, ge=1, le=20)
+    expand_query: bool = True
     score_threshold: float | None = Field(default=None, ge=0.0, le=1.0)
     history: list[HistoryTurn] = Field(default_factory=list, max_length=20)
 
@@ -355,8 +357,21 @@ def create_app(root: Path | str | None = None) -> FastAPI:
             if body.score_threshold is not None
             else threshold_for_script(script)
         )
+        expansion_info: dict = {"method": "off", "queries": []}
+        expansion_model = None
+        if body.provider == "ollama" and body.expand_query:
+            expansion_model = body.model
+            if not expansion_model and expansion_mode() == "llm":
+                status = ollama_status()
+                installed = status["models"]
+                if installed and OLLAMA_MODEL not in installed and f"{OLLAMA_MODEL}:latest" not in installed:
+                    expansion_model = installed[0]
         chunks, selected, reranked = manager.retrieve(
-            wid, normalized, body.doc_ids, body.top_k, threshold
+            wid, normalized, body.doc_ids, body.top_k, threshold,
+            original_query=body.question,
+            expansion_model=expansion_model,
+            expand=body.expand_query,
+            expansion_info=expansion_info,
         )
         history = [turn.model_dump() for turn in body.history]
 
@@ -389,6 +404,7 @@ def create_app(root: Path | str | None = None) -> FastAPI:
                 "hybrid": True,
                 "reranked": reranked,
                 "verification": None,
+                "query_expansion": expansion_info,
             }
 
         package = build_prompt(normalized, chunks, script, history=history)
@@ -426,6 +442,7 @@ def create_app(root: Path | str | None = None) -> FastAPI:
             "hybrid": True,
             "reranked": reranked,
             "verification": verification,
+            "query_expansion": expansion_info,
         }
         return redact(result, key)
 

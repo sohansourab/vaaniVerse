@@ -30,6 +30,7 @@ from ingestion.chunker import chunk_document
 from ingestion.parser import PIPELINE_VERSION, parse_document
 from retrieval.embeddings import EMBEDDING_DIM, embed_chunks, embed_query
 from retrieval.hybrid import BM25Index
+from retrieval.query_expansion import env_float, expand_query
 from retrieval.vector_store import FAISSVectorStore, VectorStore
 
 logger = logging.getLogger(__name__)
@@ -106,16 +107,31 @@ class WorkspaceIndex(VectorStore):
         top_k: int = TOP_K,
         score_threshold: float = 0.45,
         filter_by=None,
+        *,
+        expanded_queries: list[str] | None = None,
     ):
         if self.total_vectors == 0:
             return []
         with _MODEL_LOCK:
-            query_vector = np.asarray(embed_query(query_text), dtype=np.float32)
             reranking = self._reranking_active()
             count = max(top_k, RERANK_CANDIDATES, HYBRID_CANDIDATES) if reranking else top_k
-            results = self._hybrid_search(
-                query_text, query_vector, count, score_threshold, filter_by
-            )
+            if expanded_queries:
+                results = self.expanded_hybrid_search(
+                    query_text,
+                    expanded_queries,
+                    count,
+                    score_threshold,
+                    filter_by,
+                    expansion_weight=env_float("V2_QUERY_EXPANSION_WEIGHT", 1.0, 0.0, 2.0),
+                    embedder=embed_query,
+                    alpha=env_float("V2_HYBRID_ALPHA", 0.8, 0.0, 1.0),
+                )
+            else:
+                query_vector = np.asarray(embed_query(query_text), dtype=np.float32)
+                results = self._hybrid_search(
+                    query_text, query_vector, count, score_threshold, filter_by,
+                    alpha=env_float("V2_HYBRID_ALPHA", 0.8, 0.0, 1.0),
+                )
             if reranking and results:
                 # The existing reranker records `score` as the dense score.
                 dense_scores = {c.chunk_id: c.retrieval_score for c in results}
@@ -564,6 +580,11 @@ class WorkspaceManager:
         doc_ids: list[str] | None,
         top_k: int,
         threshold: float,
+        *,
+        original_query: str | None = None,
+        expansion_model: str | None = None,
+        expand: bool = False,
+        expansion_info: dict | None = None,
     ):
         with self.lock(wid):
             state = self._load(wid)
@@ -575,7 +596,20 @@ class WorkspaceManager:
             index = state.index.select(
                 lambda r: r.get("workspace_id") == wid and r.get("doc_id") in allowed
             )
-        chunks = index.query(query, top_k=top_k, score_threshold=threshold)
+        expanded = []
+        if expand and index.total_vectors:
+            expansion = expand_query(
+                query, original_query=original_query, model=expansion_model
+            )
+            expanded = expansion.queries
+            if expansion_info is not None:
+                expansion_info.update(method=expansion.method, queries=list(expanded))
+        if expanded:
+            chunks = index.query(
+                query, top_k=top_k, score_threshold=threshold, expanded_queries=expanded
+            )
+        else:
+            chunks = index.query(query, top_k=top_k, score_threshold=threshold)
         chunks = [
             c for c in chunks
             if c.metadata.get("workspace_id") == wid and c.metadata.get("doc_id") in allowed

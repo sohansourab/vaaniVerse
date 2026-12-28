@@ -369,6 +369,37 @@ These move no retrieval number above, but they change observable behaviour.
 
 ---
 
+### V2 Phase 2 — bilingual query expansion
+
+The current persisted index contains **26 chunks**. All 53 questions in `eval/gold_qa.jsonl` were run offline with a retrieval threshold of 0 and the cross-encoder disabled. Accuracy is measured on the 37 in-corpus questions. Latency includes query expansion.
+
+| Configuration | Recall@5 | MRR | Precision@5 | Latency p50 | Latency p95 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Baseline (`eval/run_eval.py --offline`) | 0.4324 | 0.3149 | 0.0973 | 500 ms | 584 ms |
+| V2 hybrid, alpha 0.8, expansion off | 0.4595 | 0.3135 | 0.1081 | 420 ms | 506 ms |
+| V2 deterministic expansion | 0.4595 | 0.3090 | 0.1135 | 566 ms | 804 ms |
+| **V2 local LLM + deterministic expansion** | **0.5405** | **0.3649** | **0.1297** | **4825 ms** | **10378 ms** |
+
+| Language | n | Baseline recall@5 | V2 LLM recall@5 | Baseline MRR | V2 LLM MRR |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Telugu | 23 | 0.4348 | 0.5217 | 0.2674 | 0.3304 |
+| Tenglish | 7 | 0.2857 | 0.5714 | 0.2857 | 0.3857 |
+| English | 7 | 0.5714 | 0.5714 | 0.5000 | 0.4571 |
+
+The default v2 configuration uses `qwen3.5:4b`, a dense weight of 0.8, and an expansion weight of 1.0. In this run, 50 queries used an LLM translation and 3 used the deterministic fallback. Set `V2_QUERY_EXPANSION=off` for the fastest v2 mode. Deterministic expansion remains available when the LLM fails or times out.
+
+With the API's per-script relevance thresholds, the original query must retrieve at least one passage before expanded queries can contribute. In the earlier experiment with cached translations, this preserved the baseline out-of-domain pass rate of 0.375 on the current index, while gated recall@5 rose from 0.3514 to 0.4054.
+
+The cross-encoder model was unavailable in the local cache, so its existing settings were retained and it remains disabled by default. The hybrid dense/BM25 weights were tuned instead.
+
+```bash
+.venv/Scripts/python eval/run_eval.py --offline
+.venv/Scripts/python eval/run_v2_eval.py --mode llm --out eval/v2_llm.json
+.venv/Scripts/python eval/run_v2_eval.py --mode off --out eval/v2_off.json
+```
+
+---
+
 ## Threats to validity
 
 Read these before quoting any number above.

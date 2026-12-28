@@ -878,6 +878,8 @@ class VectorStore:
         top_k: int,
         score_threshold: float,
         filter_by: dict[str, Any] | None,
+        *,
+        alpha: float | None = None,
     ) -> list[RetrievedChunk]:
         """
         Dense ∪ BM25, fused by Reciprocal Rank Fusion.
@@ -915,7 +917,7 @@ class VectorStore:
         fused = reciprocal_rank_fusion(
             [chunk.chunk_id for chunk in dense],
             lexical_ids,
-            alpha=HYBRID_ALPHA,
+            alpha=HYBRID_ALPHA if alpha is None else alpha,
             k=RRF_K,
         )
 
@@ -959,6 +961,74 @@ class VectorStore:
                 break
 
         return results
+
+    def expanded_hybrid_search(
+        self,
+        query_text: str,
+        expanded_queries: list[str],
+        top_k: int = TOP_K,
+        score_threshold: float = SCORE_THRESHOLD,
+        filter_by: dict[str, Any] | None = None,
+        *,
+        expansion_weight: float = 0.7,
+        embedder=None,
+        allowed_doc_ids: set[str] | None = None,
+        alpha: float | None = None,
+    ) -> list[RetrievedChunk]:
+        """Run hybrid retrieval for each query variant and fuse the rankings."""
+        from retrieval.hybrid import fuse_query_rankings
+
+        embed = embedder or embed_query
+        variants = [query_text]
+        seen = {query_text.strip().casefold()}
+        for query in expanded_queries:
+            key = query.strip().casefold()
+            if key and key not in seen:
+                seen.add(key)
+                variants.append(query.strip())
+
+        pool = max(top_k, HYBRID_CANDIDATES)
+        if len(variants) > 1:
+            from retrieval import embeddings
+            if embed is embeddings.embed_query:
+                batch = embeddings.embed_texts(variants, show_progress=False)
+                precomputed = {q: np.asarray(v, dtype=np.float32) for q, v in zip(variants, batch)}
+                embed = precomputed.__getitem__
+
+        rankings: list[list[str]] = []
+        weights: list[float] = []
+        chunks: dict[str, RetrievedChunk] = {}
+
+        for i, variant in enumerate(variants):
+            vector = np.asarray(embed(variant), dtype=np.float32)
+            options = {} if alpha is None else {"alpha": alpha}
+            results = self._hybrid_search(
+                variant, vector, pool, score_threshold, filter_by, **options
+            )
+            ranking = []
+            for chunk in results:
+                if filter_by and any(chunk.metadata.get(k) != v for k, v in filter_by.items()):
+                    continue
+                if allowed_doc_ids is not None and chunk.metadata.get("doc_id") not in allowed_doc_ids:
+                    continue
+                ranking.append(chunk.chunk_id)
+                if chunk.chunk_id not in chunks:
+                    chunks[chunk.chunk_id] = chunk
+                elif chunk.retrieval_score > chunks[chunk.chunk_id].retrieval_score:
+                    chunks[chunk.chunk_id] = chunk
+            # Preserve the original query's abstention gate for out-of-domain questions.
+            if i == 0 and not ranking:
+                return []
+            rankings.append(ranking)
+            weights.append(1.0 if i == 0 else expansion_weight)
+
+        fused = fuse_query_rankings(rankings, weights, k=RRF_K)
+        output = []
+        for chunk_id, score in fused[:top_k]:
+            chunk = chunks[chunk_id]
+            chunk.metadata["expanded_score"] = round(score, 6)
+            output.append(chunk)
+        return output
 
     @staticmethod
     def _reranking_active() -> bool:
