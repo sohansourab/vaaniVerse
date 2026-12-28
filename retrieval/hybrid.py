@@ -154,3 +154,27 @@ def reciprocal_rank_fusion(
     for rank, doc_id in enumerate(lexical_ids):
         fused[doc_id] = fused.get(doc_id, 0.0) + (1.0 - alpha) / (k + rank + 1)
     return sorted(fused.items(), key=lambda kv: kv[1], reverse=True)
+
+
+def fuse_query_rankings(
+    rankings: list[list[str]],
+    weights: list[float] | None = None,
+    *,
+    k: int = 60,
+) -> list[tuple[str, float]]:
+    """Fuse any number of ranked lists with weighted reciprocal rank fusion."""
+    if weights is None:
+        weights = [1.0] * len(rankings)
+    if len(weights) != len(rankings):
+        raise ValueError("Each ranking must have a corresponding weight.")
+    fused: dict[str, float] = {}
+    for ranking, weight in zip(rankings, weights):
+        seen: set[str] = set()
+        rank = 0
+        for chunk_id in ranking:
+            if chunk_id in seen:
+                continue
+            seen.add(chunk_id)
+            rank += 1
+            fused[chunk_id] = fused.get(chunk_id, 0.0) + weight / (k + rank)
+    return sorted(fused.items(), key=lambda item: item[1], reverse=True)
