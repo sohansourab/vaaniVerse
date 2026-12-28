@@ -3,3 +3,4 @@ tesseract-ocr-tel
 tesseract-ocr-eng
 poppler-utils
 libgomp1
+ffmpeg

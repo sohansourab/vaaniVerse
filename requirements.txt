@@ -9,6 +9,10 @@ Pillow
 spacy
 indic-nlp-library
 FlagEmbedding
+# CPU images must install the PyTorch CPU wheel first and pin it. A bare
+# `pip install -r requirements.txt` otherwise resolves the default PyPI CUDA
+# build, and FlagEmbedding / sentence-transformers will keep those nvidia-*
+# libraries even if torch is later replaced with the CPU wheel.
 torch
 sentence-transformers
 faiss-cpu
