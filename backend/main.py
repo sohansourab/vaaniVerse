@@ -13,7 +13,7 @@ import httpx
 from fastapi import APIRouter, Depends, FastAPI, File, Query, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
 from starlette.concurrency import run_in_threadpool
@@ -61,6 +61,11 @@ class WorkspaceCreate(BaseModel):
         if not value:
             raise ValueError("Workspace name cannot be blank.")
         return value
+
+
+class PageUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+    text: str = Field(..., strict=True, max_length=100_000)
 
 
 class HistoryTurn(BaseModel):
@@ -345,6 +350,34 @@ def create_app(root: Path | str | None = None) -> FastAPI:
     @router.delete("/workspaces/{wid}/documents/{doc_id}")
     def delete_document(wid: str, doc_id: str):
         return manager.delete_document(wid, doc_id)
+
+    @router.get("/workspaces/{wid}/documents/{doc_id}/pages")
+    def list_pages(wid: str, doc_id: str):
+        return manager.list_pages(wid, doc_id)
+
+    @router.get("/workspaces/{wid}/documents/{doc_id}/pages/{page_num}")
+    def get_page(
+        wid: str,
+        doc_id: str,
+        page_num: int,
+        format: Literal["json", "png", "text"] = Query(default="json"),
+        chunk_id: str | None = Query(default=None, max_length=200),
+    ):
+        result = manager.get_page(
+            wid,
+            doc_id,
+            page_num,
+            include_image=format != "text",
+            chunk_id=chunk_id,
+            raw_image=format == "png",
+        )
+        if format == "png":
+            return Response(content=result, media_type="image/png")
+        return result
+
+    @router.patch("/workspaces/{wid}/documents/{doc_id}/pages/{page_num}")
+    def update_page(wid: str, doc_id: str, page_num: int, body: PageUpdate):
+        return manager.update_page(wid, doc_id, page_num, body.text)
 
     @router.post("/workspaces/{wid}/ask")
     def ask(wid: str, body: AskRequest):

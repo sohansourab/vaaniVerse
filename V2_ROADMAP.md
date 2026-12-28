@@ -27,7 +27,7 @@ Workspaces separate local collections. The local server is intended for a single
 
 ## Phase 3 — Interactive Source Viewer & OCR Review
 
-**Status: planned.**
+**Status: implemented.** The right drawer renders original PDF pages with cited-passage highlights and supports inline OCR correction and page-level re-indexing.
 
 - Add `GET /api/workspaces/{wid}/documents/{doc_id}/pages/{page_num}` to `backend/main.py`, rendering the stored PDF with PyMuPDF and returning or overlaying highlights for cited passages.
 - Extend the right drawer in `frontend-v2/src/App.jsx` to open the exact PDF page and highlight the supporting passage.

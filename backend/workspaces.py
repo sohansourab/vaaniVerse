@@ -1,9 +1,12 @@
 """Persistent, isolated document workspaces for VāṇiVerse v2."""
 from __future__ import annotations
 
+import base64
+import difflib
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -26,8 +29,9 @@ from core.config import (
     TOP_K,
 )
 from core.exceptions import DocumentParseError, OCREngineError, UnsupportedFileTypeError
-from ingestion.chunker import chunk_document
-from ingestion.parser import PIPELINE_VERSION, parse_document
+from ingestion.chunker import chunk_document, chunk_page
+from ingestion.normalizer import normalize
+from ingestion.parser import PIPELINE_VERSION, ParsedPage, _looks_like_corrupted_text, parse_document
 from retrieval.embeddings import EMBEDDING_DIM, embed_chunks, embed_query
 from retrieval.hybrid import BM25Index
 from retrieval.query_expansion import env_float, expand_query
@@ -72,6 +76,115 @@ def write_json(path: Path, data: object) -> None:
 def read_json(path: Path):
     with open(path, "r", encoding="utf-8") as handle:
         return json.load(handle)
+
+
+LOW_OCR_CONFIDENCE = 0.70
+
+
+def page_quality(page: dict) -> dict:
+    text = page.get("text") or ""
+    engine = page.get("ocr_engine")
+    confidence = page.get("ocr_confidence")
+    if isinstance(confidence, (int, float)) and math.isfinite(confidence):
+        confidence = float(confidence)
+        if confidence > 1:
+            confidence /= 100.0
+    else:
+        confidence = None
+    edited = bool(page.get("edited", False))
+    ocr_used = bool(page.get("ocr_used", bool(engine)))
+    low_confidence = confidence is not None and confidence < LOW_OCR_CONFIDENCE
+    compact = "".join(text.split())
+    invalid = sum(
+        1 for ch in compact if ch == "\ufffd" or 0xE000 <= ord(ch) <= 0xF8FF
+    )
+    garbled = _looks_like_corrupted_text(text) or (
+        invalid > 0 and (invalid >= 3 or invalid / max(1, len(compact)) >= 0.05)
+    )
+    warnings = []
+    if low_confidence and not edited:
+        warnings.append("low_confidence")
+    if garbled:
+        warnings.append("garbled")
+    if not compact and not edited:
+        warnings.append("empty")
+    return {
+        "page_number": page["page_number"],
+        "char_count": len(text),
+        "ocr_used": ocr_used,
+        "ocr_engine": engine,
+        "ocr_confidence": confidence,
+        "low_confidence": low_confidence,
+        "garbled": garbled,
+        "needs_review": bool(warnings),
+        "warnings": warnings,
+        "edited": edited,
+        "edited_at": page.get("edited_at"),
+    }
+
+
+def passage_highlights(page, passage: str) -> list[dict]:
+    """Locate a cited passage and return coordinates relative to the rendered page."""
+    if not passage or not passage.strip():
+        return []
+    words = page.get_text("words")
+    if not words:
+        return []
+
+    def key(value: str) -> str:
+        return normalize(value, transliterate=True).casefold()
+
+    pdf_tokens = [key(w[4]) for w in words]
+    target = [key(w) for w in passage.split()]
+    if not target:
+        return []
+
+    # Bound matching work for unusually dense pages.
+    if len(pdf_tokens) > 5000 or len(target) > 5000:
+        pdf_tokens = pdf_tokens[:5000]
+        target = target[:5000]
+
+    matcher = difflib.SequenceMatcher(None, pdf_tokens, target, autojunk=False)
+    matched: set[int] = set()
+    minimum = min(2, len(target))
+    for block in matcher.get_matching_blocks():
+        if block.size >= minimum:
+            matched.update(range(block.a, block.a + block.size))
+
+    # Transliteration can merge or change words; retry with the original spelling.
+    if not matched:
+        raw_pdf = [w[4].casefold() for w in words[:5000]]
+        raw_target = [w.casefold() for w in passage.split()[:5000]]
+        matcher = difflib.SequenceMatcher(None, raw_pdf, raw_target, autojunk=False)
+        for block in matcher.get_matching_blocks():
+            if block.size >= minimum:
+                matched.update(range(block.a, block.a + block.size))
+
+    lines: list[tuple[tuple[int, int], pymupdf.Rect]] = []
+    previous = -2
+    for i in sorted(matched):
+        word = words[i]
+        line = (word[5], word[6])
+        rect = pymupdf.Rect(word[:4])
+        if lines and previous == i - 1 and lines[-1][0] == line:
+            lines[-1] = (line, lines[-1][1] | rect)
+        else:
+            lines.append((line, rect))
+        previous = i
+
+    bounds = page.rect
+    result = []
+    for _, rect in lines:
+        rect = (rect * page.rotation_matrix) & bounds
+        if rect.is_empty or bounds.width <= 0 or bounds.height <= 0:
+            continue
+        result.append({
+            "x": round((rect.x0 - bounds.x0) / bounds.width, 6),
+            "y": round((rect.y0 - bounds.y0) / bounds.height, 6),
+            "width": round(rect.width / bounds.width, 6),
+            "height": round(rect.height / bounds.height, 6),
+        })
+    return result
 
 
 class WorkspaceIndex(VectorStore):
@@ -550,6 +663,224 @@ class WorkspaceManager:
             self._commit(wid, state, index, documents, pages)
             self._pending.get(wid, set()).discard(path.name)
         return dict(document), False
+
+    def _document(self, wid: str, state: WorkspaceState, doc_id: str) -> dict:
+        document = state.documents.get(doc_id)
+        if (
+            not isinstance(doc_id, str)
+            or not ID_RE.fullmatch(doc_id)
+            or document is None
+            or document.get("workspace_id") != wid
+        ):
+            raise WorkspaceError(404, "Document not found.")
+        return document
+
+    def _page(self, wid: str, state: WorkspaceState, doc_id: str, page_num: int) -> tuple[dict, dict]:
+        document = self._document(wid, state, doc_id)
+        if page_num < 1 or page_num > document["total_pages"]:
+            raise WorkspaceError(404, "Page not found.")
+        for page in state.pages.get(doc_id, []):
+            if page.get("page_number") == page_num:
+                return document, page
+        raise WorkspaceError(404, "Page not found.")
+
+    def list_pages(self, wid: str, doc_id: str) -> dict:
+        with self.lock(wid):
+            state = self._load(wid)
+            document = self._document(wid, state, doc_id)
+            pages = [page_quality(p) for p in state.pages.get(doc_id, [])]
+            return {
+                "workspace_id": wid,
+                "doc_id": doc_id,
+                "filename": document["filename"],
+                "total_pages": document["total_pages"],
+                "flagged_count": sum(1 for p in pages if p["needs_review"]),
+                "pages": pages,
+            }
+
+    def get_page(
+        self,
+        wid: str,
+        doc_id: str,
+        page_num: int,
+        *,
+        include_image: bool = True,
+        chunk_id: str | None = None,
+        raw_image: bool = False,
+    ):
+        with self.lock(wid):
+            state = self._load(wid)
+            document, page = self._page(wid, state, doc_id, page_num)
+            result = {
+                "workspace_id": wid,
+                "doc_id": doc_id,
+                "filename": document["filename"],
+                "total_pages": document["total_pages"],
+                **page_quality(page),
+                "text": page.get("text", ""),
+                "edit_text": page.get("raw_text", page.get("text", "")) or "",
+            }
+            passage = ""
+            if chunk_id is not None:
+                chunk = next(
+                    (
+                        r for r in state.index.catalog()
+                        if r.get("workspace_id") == wid
+                        and r.get("doc_id") == doc_id
+                        and r.get("page_number") == page_num
+                        and r.get("chunk_id") == chunk_id
+                    ),
+                    None,
+                )
+                if chunk is not None:
+                    passage = chunk.get("text", "")
+            if not include_image:
+                return result
+
+            directory = (self.path(wid) / "pdfs").resolve()
+            path = (directory / f"{doc_id}.pdf").resolve()
+            if path.parent != directory or not path.is_file():
+                raise WorkspaceError(404, "Original PDF not found.")
+            with _MODEL_LOCK:
+                try:
+                    with pymupdf.open(str(path)) as pdf:
+                        if page_num > pdf.page_count:
+                            raise WorkspaceError(404, "Page not found.")
+                        pdf_page = pdf.load_page(page_num - 1)
+                        width, height = pdf_page.rect.width, pdf_page.rect.height
+                        if width <= 0 or height <= 0:
+                            raise ValueError("Invalid page dimensions.")
+                        # Keep rendering memory bounded for unusually large pages.
+                        zoom = min(1.6, 2000.0 / max(width, height))
+                        pixmap = pdf_page.get_pixmap(
+                            matrix=pymupdf.Matrix(zoom, zoom),
+                            colorspace=pymupdf.csRGB,
+                            alpha=False,
+                        )
+                        png = pixmap.tobytes("png")
+                        highlights = passage_highlights(pdf_page, passage)
+                except WorkspaceError:
+                    raise
+                except Exception:
+                    logger.error("Could not render page in workspace %s", wid)
+                    raise WorkspaceError(422, "Could not render this PDF page.") from None
+            if raw_image:
+                return png
+            result.update({
+                "image": "data:image/png;base64," + base64.b64encode(png).decode("ascii"),
+                "image_width": pixmap.width,
+                "image_height": pixmap.height,
+                "highlights": highlights,
+            })
+            return result
+
+    def update_page(self, wid: str, doc_id: str, page_num: int, text: str) -> dict:
+        with self.lock(wid):
+            state = self._load(wid)
+            document, original = self._page(wid, state, doc_id, page_num)
+            document = dict(document)
+            original = dict(original)
+
+        try:
+            text.encode("utf-8")
+        except UnicodeEncodeError:
+            raise WorkspaceError(422, "Page text contains invalid Unicode characters.") from None
+
+        # Preserve the spelling and script chosen by the reviewer.
+        normalized = normalize(text, transliterate=False)
+        parsed = ParsedPage(
+            page_number=page_num,
+            raw_text=text,
+            normalized_text=normalized,
+            images=[],
+            metadata={
+                "source": document["filename"],
+                "page_number": page_num,
+                "total_pages": document["total_pages"],
+                "has_images": False,
+                "ocr_engine": original.get("ocr_engine"),
+                "ocr_confidence": original.get("ocr_confidence"),
+                "edited": True,
+            },
+        )
+        with _MODEL_LOCK:
+            chunks = chunk_page(parsed, source_name=document["filename"])
+            if normalized and not chunks:
+                raise WorkspaceError(422, "Page text must contain readable words.")
+            batches = [
+                np.asarray(
+                    embed_chunks(chunks[start:start + 16], show_progress=False),
+                    dtype=np.float32,
+                )
+                for start in range(0, len(chunks), 16)
+            ]
+
+        for i, chunk in enumerate(chunks):
+            chunk.chunk_id = f"{doc_id}_p{page_num}_{i}"
+            chunk.metadata.update({
+                "chunk_id": chunk.chunk_id,
+                "source": document["filename"],
+                "doc_id": doc_id,
+                "workspace_id": wid,
+                "file_hash": document["file_hash"],
+                "pipeline_version": document.get("pipeline_version", PIPELINE_VERSION),
+            })
+
+        with self.lock(wid):
+            state = self._load(wid)
+            document, current = self._page(wid, state, doc_id, page_num)
+            if current != original:
+                raise WorkspaceError(409, "This page changed while saving. Reload it and try again.")
+
+            def is_target(record: dict) -> bool:
+                return (
+                    record.get("workspace_id") == wid
+                    and record.get("doc_id") == doc_id
+                    and record.get("page_number") == page_num
+                )
+
+            index = state.index.select(lambda r: not is_target(r))
+            if chunks:
+                matrix = np.ascontiguousarray(np.vstack(batches), dtype=np.float32)
+                index._store.add(chunks, matrix)
+            index._bm25 = None
+
+            updated = {
+                **current,
+                "text": normalized,
+                "raw_text": text.strip(),
+                "edited": True,
+                "edited_at": now(),
+            }
+            doc_pages = [
+                updated if p.get("page_number") == page_num else p
+                for p in state.pages[doc_id]
+            ]
+            updated_document = {
+                **document,
+                "total_chunks": sum(
+                    1 for r in index.catalog()
+                    if r.get("workspace_id") == wid and r.get("doc_id") == doc_id
+                ),
+            }
+            self._commit(
+                wid,
+                state,
+                index,
+                {**state.documents, doc_id: updated_document},
+                {**state.pages, doc_id: doc_pages},
+            )
+            return {
+                "workspace_id": wid,
+                "doc_id": doc_id,
+                "filename": document["filename"],
+                "total_pages": document["total_pages"],
+                **page_quality(updated),
+                "text": updated["text"],
+                "edit_text": updated["raw_text"],
+                "chunk_count": len(chunks),
+                "document": dict(updated_document),
+            }
 
     def delete_document(self, wid: str, doc_id: str) -> dict:
         with self.lock(wid):
