@@ -37,12 +37,13 @@ Workspaces separate local collections. The local server is intended for a single
 
 ## Phase 4 — Offline Power Features
 
-**Status: planned.** Phase 1 already provides read-only Ollama detection at `GET /api/ollama/status`.
+**Status: implemented.**
 
-- Add `POST /api/ollama/pull` to `backend/main.py`, streaming download progress for recommended models such as `qwen2.5:7b` or `gemma2:9b`, and enable the download control in `frontend-v2/src/App.jsx`.
-- Add an optional `backend/speech.py` adapter for [TelegramMessenger/TinyASR](https://huggingface.co/TelegramMessenger/TinyASR), using its quantized INT4 Zipformer packs and built-in Silero VAD. The backend must start when the optional native dependencies are missing.
-- Check which Telugu, Hindi, Tamil, Kannada, and English packs are available and download only the required ones.
-- Add `POST /api/transcribe`, accepting audio and an explicit user-selected language code, and connect it to the microphone control in `frontend-v2/src/App.jsx`.
+- `GET /api/ollama/status` reports local Ollama availability and installed models. `POST /api/ollama/pull` in `backend/main.py` streams download progress to the left sidebar for models such as `qwen3.5:4b` and `qwen2.5:7b`.
+- The optional `backend/asr.py` adapter uses [TelegramMessenger/TinyASR](https://huggingface.co/TelegramMessenger/TinyASR), with quantized INT4 Zipformer packs and Silero VAD. The backend starts when the optional native dependencies are missing.
+- Telugu, Tamil, Kannada, and Malayalam use `ta-te-kn-ml`; English uses `en-ru-uk` or another English pack; Hindi uses `hi-mr-ur`. Packs are installed manually and never downloaded automatically.
+- `POST /api/transcribe` accepts audio and an explicit language. The microphone control inserts the transcript into the question box for review.
+- Setup: use **Pull model** in the sidebar or run `ollama pull qwen3.5:4b`. For speech recognition, build TinyASR with `cargo rustc --release --features c-api --crate-type cdylib`, place the required language packs and `silero_vad.onnx.gz` from `TelegramMessenger/TinyASR` in `data/tinyasr/models/`, and configure `TINYASR_LIBRARY` and `TINYASR_MODEL_DIR`. Full instructions are in `frontend-v2/README.md`; tests are in `tests/test_ollama_and_asr.py`.
 
 ## Future Backlog
 

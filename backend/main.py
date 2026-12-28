@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
@@ -10,7 +11,7 @@ from pathlib import Path
 from typing import Literal
 
 import httpx
-from fastapi import APIRouter, Depends, FastAPI, File, Query, Request, UploadFile
+from fastapi import APIRouter, Depends, FastAPI, File, Form, Query, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
@@ -108,10 +109,22 @@ def safe_filename(filename: str | None) -> str:
     return filename
 
 
+def _public_ollama_url() -> str:
+    # Avoid exposing credentials that may be embedded in a configured URL.
+    try:
+        url = httpx.URL(OLLAMA_BASE_URL)
+        return str(url.copy_with(username=None, password=None, query=None, fragment=None)).rstrip("/")
+    except Exception:
+        return ""
+
+
 def ollama_status() -> dict:
     result = {
+        "available": False,
         "reachable": False,
+        "base_url": _public_ollama_url(),
         "models": [],
+        "active_model": OLLAMA_MODEL,
         "default_model": OLLAMA_MODEL,
     }
     try:
@@ -124,10 +137,28 @@ def ollama_status() -> dict:
                 name = entry.get("name") or entry.get("model")
                 if isinstance(name, str) and name:
                     models.append(name)
-        result.update(reachable=True, models=models)
+        active = OLLAMA_MODEL
+        if models and active not in models and f"{active}:latest" not in models:
+            active = models[0]
+        result.update(available=True, reachable=True, models=models, active_model=active)
     except Exception:
         pass
     return result
+
+
+class PullRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    model: str = Field(..., strict=True, min_length=1, max_length=200)
+
+    @field_validator("model")
+    @classmethod
+    def valid_model(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("Model name cannot be blank.")
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]*", value) or ".." in value:
+            raise ValueError("Invalid model name.")
+        return value
 
 
 class _RequestGenerator(Generator):
@@ -272,6 +303,56 @@ def create_app(root: Path | str | None = None) -> FastAPI:
     @router.get("/ollama/status")
     def get_ollama_status():
         return ollama_status()
+
+    @router.post("/ollama/pull")
+    async def pull_ollama_model(body: PullRequest):
+        from backend.ollama import pull_model
+        return await pull_model(OLLAMA_BASE_URL, body.model)
+
+    @router.get("/asr/status")
+    def get_asr_status():
+        try:
+            from backend import asr
+        except Exception as exc:
+            logger.warning("ASR adapter unavailable (%s)", type(exc).__name__)
+            return {
+                "available": False,
+                "reason": "TinyASR is unavailable. See frontend-v2/README.md for setup instructions.",
+                "languages": [],
+                "default_language": "te",
+            }
+        return asr.recognizer.status()
+
+    @router.post("/transcribe")
+    def transcribe_audio(
+        file: UploadFile = File(...),
+        language: str = Form(default="te"),
+    ):
+        try:
+            try:
+                from backend import asr
+            except Exception as exc:
+                logger.warning("ASR adapter unavailable (%s)", type(exc).__name__)
+                raise WorkspaceError(
+                    503, "TinyASR is unavailable. See frontend-v2/README.md for setup instructions."
+                ) from None
+            try:
+                language = language.strip().lower()
+                asr.recognizer.require(language)
+                data = file.file.read(asr.MAX_AUDIO_BYTES + 1)
+                return asr.recognizer.transcribe(
+                    data,
+                    language=language,
+                    filename=file.filename or "",
+                    content_type=file.content_type or "",
+                )
+            except asr.ASRError as exc:
+                raise WorkspaceError(exc.status, exc.message) from None
+            except Exception as exc:
+                logger.error("Audio transcription failed (%s)", type(exc).__name__)
+                raise WorkspaceError(500, "Local audio transcription failed.") from None
+        finally:
+            file.file.close()
 
     @router.post("/workspaces", status_code=201)
     def create_workspace(body: WorkspaceCreate):
