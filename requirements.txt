@@ -17,5 +17,4 @@ groq
 httpx
 numpy
 tqdm
-gradio
 pytesseract

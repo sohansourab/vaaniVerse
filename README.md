@@ -2,7 +2,7 @@
 
 A local-first reading room for asking questions about PDFs in **Telugu**, **Tenglish** (Telugu typed in English letters, such as *"aathma ante emiti"*), and **English**. VāṇiVerse extracts text from digital and scanned documents, retrieves relevant passages, and answers with citations to the original pages.
 
-**VāṇiVerse v2**, on the `v2` branch, is a React interface with a FastAPI backend. It uses local BGE-M3 embeddings, FAISS and BM25 retrieval, and [Ollama](https://ollama.com) for answer generation. The existing [Hugging Face Spaces demo](https://sohansourab-vaaniverse.hf.space) runs the earlier Gradio interface.
+**VāṇiVerse v2** is the main application, with a React interface and a FastAPI backend. It uses local BGE-M3 embeddings, FAISS and BM25 retrieval, and [Ollama](https://ollama.com) for answer generation.
 
 ## Features
 
@@ -21,7 +21,7 @@ Requires Python 3.12+, Node.js 20.19+ or 22.12+, and Ollama. The initial downloa
 ### Windows (PowerShell)
 
 ```powershell
-git clone --branch v2 https://github.com/sohansourab/vaaniVerse.git
+git clone https://github.com/sohansourab/vaaniVerse.git
 Set-Location vaaniVerse
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
@@ -32,7 +32,7 @@ Copy-Item .env.example .env
 ### Linux and macOS (Bash)
 
 ```bash
-git clone --branch v2 https://github.com/sohansourab/vaaniVerse.git
+git clone https://github.com/sohansourab/vaaniVerse.git
 cd vaaniVerse
 python -m venv .venv
 source .venv/bin/activate
@@ -131,7 +131,6 @@ V2 currently runs as a single-user local application. The options below are poss
 | Home server with Tailscale | Private access from your other devices | Keeps documents and models on your hardware; requires HTTPS access for microphone use on remote origins |
 | Docker Compose with Ollama | Self-hosting on a VPS, GPU server, or NAS | Needs a new v2 container image and persistent volumes |
 | CPU container with Groq | Lower-cost online demo | Needs user accounts or another access-control layer; questions and retrieved passages are sent to Groq |
-| Separate Hugging Face Docker Space | Public demonstration | Needs persistent storage and a plan for Ollama or Groq |
 | Desktop app with Tauri or Electron | Offline installation by nontechnical users | Needs packaging for Python, the frontend, and model downloads |
 
 Any remote deployment should account for these requirements:
@@ -177,7 +176,6 @@ On a 53-query benchmark, bilingual query expansion improved recall@5 from **0.43
 
 The repository retains the earlier interfaces, which share the ingestion, retrieval, and reasoning modules:
 
-- **Gradio:** `app.py` is the entry point for Hugging Face Spaces.
 - **Legacy API and Streamlit:** ingest documents with `python -m scripts.ingest_documents --input data/documents/<file>.pdf`, then run `uvicorn api.main:app --reload` and `streamlit run frontend/app.py` in separate terminals. The legacy API supports FAISS or Qdrant and can use a server-configured Groq key through `LLM_PROVIDER=groq`.
 - **Legacy deployment:** see [docs/DEPLOY.md](docs/DEPLOY.md).
 
