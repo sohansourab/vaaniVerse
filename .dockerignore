@@ -4,8 +4,9 @@
 __pycache__/
 *.pyc
 .pytest_cache/
-data/
-*.faiss
+# Keep the prebuilt FAISS index for cold starts, but not local uploads or OCR data.
+data/documents/
+data/tessdata/
 *.pkl
 .env
 .env.*

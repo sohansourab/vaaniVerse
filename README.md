@@ -1,6 +1,6 @@
 
 
-# VāṇiVerse - [![Live Demo](https://img.shields.io/badge/Live%20Demo-Hugging%20Face%20Spaces-yellow?logo=huggingface)](https://sohansourab-vaaniverse.hf.space)
+# VāṇiVerse - [![Live Demo](https://img.shields.io/badge/Live%20Demo-Azure%20Container%20Apps-0078D4?logo=microsoftazure&logoColor=white)](https://vaaniverse.bravehill-d06ed2e5.eastasia.azurecontainerapps.io/)
 
 Multilingual (Telugu, Romanized Telugu/Tenglish, English) RAG pipeline with hybrid retrieval, OCR fallback for legacy-font PDFs, and inline source citations.
 
