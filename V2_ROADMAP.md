@@ -18,13 +18,12 @@ Workspaces separate local collections. The local server is intended for a single
 
 ## Phase 2 — Better Retrieval
 
-**Status: planned.**
+**Status: implemented.** Query expansion is in `retrieval/query_expansion.py`, multi-query fusion is in `retrieval/hybrid.py` and `retrieval/vector_store.py`, and `eval/run_v2_eval.py` benchmarks the v2 retriever. Results are recorded in `docs/EVALUATION.md`.
 
-- Add bilingual Telugu ↔ English query expansion and Tenglish normalization in a new `retrieval/query_expansion.py`, building on `ingestion/normalizer.py`.
-- Connect expansion to `WorkspaceIndex.query()` in `backend/workspaces.py`, preserving workspace and document filters.
-- Tune `retrieval/reranker.py` and the retrieval settings in `core/config.py`.
-- Benchmark against the 53 queries in `eval/gold_qa.jsonl` using `eval/run_eval.py`, `scripts/benchmark_retrieval.py`, `scripts/measure_reranker.py`, and `scripts/calibrate_threshold.py`.
-- Compare with the recorded baseline of approximately 43% recall@5 (0.4324 in `README.md`) and record actual overall and per-language results in `docs/EVALUATION.md`.
+- Bilingual Telugu ↔ English query expansion and Tenglish normalization use local Ollama, with a deterministic fallback.
+- `WorkspaceIndex.query()` in `backend/workspaces.py` fuses original and expanded queries while preserving workspace and document filters.
+- V2 hybrid retrieval uses `V2_HYBRID_ALPHA=0.8`. The optional cross-encoder remains disabled by default.
+- The 53 queries in `eval/gold_qa.jsonl` were benchmarked before and after the change.
 
 ## Phase 3 — Interactive Source Viewer & OCR Review
 

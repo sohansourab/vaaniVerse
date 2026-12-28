@@ -45,6 +45,7 @@ def vector(text: str) -> np.ndarray:
 
 @pytest.fixture
 def env(monkeypatch, tmp_path):
+    monkeypatch.setenv("V2_QUERY_EXPANSION", "off")
     monkeypatch.setattr(security, "VANIVERSE_API_KEY", "")
     monkeypatch.setattr(ws, "parse_document", lambda path, **kw: parse_document(path, ocr=False))
     monkeypatch.setattr(
