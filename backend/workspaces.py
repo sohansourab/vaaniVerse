@@ -1,0 +1,591 @@
+"""Persistent, isolated document workspaces for VāṇiVerse v2."""
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import os
+import re
+import shutil
+import tempfile
+import threading
+import uuid
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+
+import faiss
+import numpy as np
+import pymupdf
+
+from core.config import (
+    HYBRID_CANDIDATES,
+    MAX_PDF_PAGES,
+    RERANK_CANDIDATES,
+    RERANK_THRESHOLD,
+    TOP_K,
+)
+from core.exceptions import DocumentParseError, OCREngineError, UnsupportedFileTypeError
+from ingestion.chunker import chunk_document
+from ingestion.parser import PIPELINE_VERSION, parse_document
+from retrieval.embeddings import EMBEDDING_DIM, embed_chunks, embed_query
+from retrieval.hybrid import BM25Index
+from retrieval.vector_store import FAISSVectorStore, VectorStore
+
+logger = logging.getLogger(__name__)
+
+ID_RE = re.compile(r"^[0-9a-f]{32}$")
+
+# PyMuPDF is not thread-safe; serialize parsing and model inference across workspaces.
+_MODEL_LOCK = threading.RLock()
+
+
+class WorkspaceError(Exception):
+    def __init__(self, status: int, message: str):
+        super().__init__(message)
+        self.status = status
+        self.message = message
+
+
+def now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def write_bytes(path: Path, data: bytes) -> None:
+    fd, tmp = tempfile.mkstemp(prefix=".write-", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def write_json(path: Path, data: object) -> None:
+    write_bytes(path, json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8"))
+
+
+def read_json(path: Path):
+    with open(path, "r", encoding="utf-8") as handle:
+        return json.load(handle)
+
+
+class WorkspaceIndex(VectorStore):
+    """FAISS + BM25 index that always uses hybrid retrieval."""
+
+    def __init__(self, directory: Path):
+        self.backend = "faiss"
+        self._store = FAISSVectorStore(
+            index_path=str(directory / "index.faiss"),
+            meta_path=str(directory / "chunks.json"),
+        )
+        self._store._index = faiss.IndexFlatIP(EMBEDDING_DIM)
+        self._bm25: BM25Index | None = None
+
+    def select(self, predicate) -> "WorkspaceIndex":
+        result = WorkspaceIndex(Path(self._store.index_path).parent)
+        records = self._store.catalog()
+        keep = [i for i, record in enumerate(records) if predicate(record)]
+        if keep:
+            vectors = self._store._index.reconstruct_n(0, self._store._index.ntotal)
+            result._store._index.add(
+                np.ascontiguousarray(vectors[keep], dtype=np.float32)
+            )
+            result._store._metadata = [dict(records[i]) for i in keep]
+        return result
+
+    def clone(self) -> "WorkspaceIndex":
+        return self.select(lambda _: True)
+
+    def query(
+        self,
+        query_text: str,
+        top_k: int = TOP_K,
+        score_threshold: float = 0.45,
+        filter_by=None,
+    ):
+        if self.total_vectors == 0:
+            return []
+        with _MODEL_LOCK:
+            query_vector = np.asarray(embed_query(query_text), dtype=np.float32)
+            reranking = self._reranking_active()
+            count = max(top_k, RERANK_CANDIDATES, HYBRID_CANDIDATES) if reranking else top_k
+            results = self._hybrid_search(
+                query_text, query_vector, count, score_threshold, filter_by
+            )
+            if reranking and results:
+                # The existing reranker records `score` as the dense score.
+                dense_scores = {c.chunk_id: c.retrieval_score for c in results}
+                for chunk in results:
+                    chunk.score = chunk.retrieval_score
+                results = self._rerank(query_text, results, top_k, RERANK_THRESHOLD)
+                for chunk in results:
+                    chunk.retrieval_score = dense_scores[chunk.chunk_id]
+            return results[:top_k]
+
+    def save_to(self, directory: Path) -> None:
+        bm25 = self._bm25_index()
+        write_bytes(directory / "index.faiss", faiss.serialize_index(self._store._index).tobytes())
+        write_json(directory / "chunks.json", self._store.catalog())
+        write_json(
+            directory / "bm25.json",
+            {"ids": bm25._ids, "tokens": bm25._doc_tokens},
+        )
+
+    def load_from(self, directory: Path) -> None:
+        raw = np.frombuffer((directory / "index.faiss").read_bytes(), dtype=np.uint8)
+        index = faiss.deserialize_index(raw)
+        records = read_json(directory / "chunks.json")
+        lexical = read_json(directory / "bm25.json")
+        ids = [r["chunk_id"] for r in records]
+        if index.ntotal != len(records) or lexical["ids"] != ids:
+            raise WorkspaceError(500, "Workspace index is inconsistent.")
+        bm25 = BM25Index()
+        bm25._ids = list(lexical["ids"])
+        bm25._doc_tokens = [list(t) for t in lexical["tokens"]]
+        bm25._reindex()
+        self._store._index = index
+        self._store._metadata = records
+        self._bm25 = bm25
+
+
+@dataclass
+class WorkspaceState:
+    info: dict
+    index: WorkspaceIndex
+    documents: dict[str, dict] = field(default_factory=dict)
+    pages: dict[str, list[dict]] = field(default_factory=dict)
+
+
+class WorkspaceManager:
+    """
+    Each mutation writes a new immutable snapshot and then atomically switches
+    workspace.json to it, keeping FAISS, BM25, and the manifest consistent.
+    Intended for a single server process.
+    """
+
+    def __init__(self, root: Path):
+        self.root = Path(root).resolve()
+        self.root.mkdir(parents=True, exist_ok=True)
+        self._guard = threading.RLock()
+        self._locks: dict[str, threading.RLock] = {}
+        self._cache: dict[str, WorkspaceState] = {}
+        self._pending: dict[str, set[str]] = {}
+        self.jobs: dict[str, dict] = {}
+
+    def path(self, wid: str) -> Path:
+        if not isinstance(wid, str) or not ID_RE.fullmatch(wid):
+            raise WorkspaceError(404, "Workspace not found.")
+        path = self.root / wid
+        if path.resolve().parent != self.root or not (path / "workspace.json").is_file():
+            raise WorkspaceError(404, "Workspace not found.")
+        return path
+
+    def lock(self, wid: str) -> threading.RLock:
+        self.path(wid)
+        with self._guard:
+            return self._locks.setdefault(wid, threading.RLock())
+
+    def create(self, name: str) -> dict:
+        wid = uuid.uuid4().hex
+        path = self.root / wid
+        (path / "pdfs").mkdir(parents=True)
+        info = {
+            "id": wid,
+            "name": name,
+            "created_at": now(),
+            "revision": None,
+        }
+        try:
+            write_json(path / "workspace.json", info)
+        except Exception:
+            shutil.rmtree(path, ignore_errors=True)
+            raise
+        return self.summary(wid)
+
+    def _load(self, wid: str) -> WorkspaceState:
+        path = self.path(wid)
+        if wid in self._cache:
+            return self._cache[wid]
+        info = read_json(path / "workspace.json")
+        index = WorkspaceIndex(path)
+        state = WorkspaceState(info=info, index=index)
+        revision = info.get("revision")
+        if revision:
+            if not ID_RE.fullmatch(revision):
+                raise WorkspaceError(500, "Workspace metadata is invalid.")
+            snapshot = path / "snapshots" / revision
+            index.load_from(snapshot)
+            state.documents = {d["id"]: d for d in read_json(snapshot / "manifest.json")}
+            state.pages = read_json(snapshot / "pages.json")
+            for record in index.catalog():
+                if record.get("workspace_id") != wid or record.get("doc_id") not in state.documents:
+                    raise WorkspaceError(500, "Workspace index contains invalid document records.")
+        self._cache[wid] = state
+        # Remove leftovers from an interrupted process.
+        self._cleanup(wid, state)
+        return state
+
+    def _cleanup(self, wid: str, state: WorkspaceState) -> None:
+        path = self.path(wid)
+        current = state.info.get("revision")
+        snapshots = path / "snapshots"
+        if snapshots.exists():
+            for child in snapshots.iterdir():
+                if child.name != current and child.is_dir():
+                    shutil.rmtree(child, ignore_errors=True)
+        pending = self._pending.get(wid, set())
+        for pdf in (path / "pdfs").glob("*.pdf"):
+            if pdf.stem not in state.documents and pdf.name not in pending:
+                try:
+                    pdf.unlink()
+                except OSError:
+                    logger.warning("Could not remove unused PDF in workspace %s", wid)
+
+    def _commit(
+        self,
+        wid: str,
+        state: WorkspaceState,
+        index: WorkspaceIndex,
+        documents: dict[str, dict],
+        pages: dict[str, list[dict]],
+    ) -> WorkspaceState:
+        path = self.path(wid)
+        revision = uuid.uuid4().hex
+        snapshot = path / "snapshots" / revision
+        snapshot.mkdir(parents=True)
+        info = {**state.info, "revision": revision}
+        try:
+            index.save_to(snapshot)
+            write_json(snapshot / "manifest.json", list(documents.values()))
+            write_json(snapshot / "pages.json", pages)
+            write_json(path / "workspace.json", info)
+        except Exception:
+            shutil.rmtree(snapshot, ignore_errors=True)
+            raise
+        new_state = WorkspaceState(info=info, index=index, documents=documents, pages=pages)
+        self._cache[wid] = new_state
+        self._cleanup(wid, new_state)
+        return new_state
+
+    def summary(self, wid: str) -> dict:
+        with self.lock(wid):
+            state = self._load(wid)
+            return {
+                "id": wid,
+                "name": state.info["name"],
+                "created_at": state.info["created_at"],
+                "document_count": len(state.documents),
+                "chunk_count": state.index.total_vectors,
+            }
+
+    def list_workspaces(self) -> list[dict]:
+        result = []
+        for child in self.root.iterdir():
+            if child.is_dir() and ID_RE.fullmatch(child.name) and (child / "workspace.json").is_file():
+                result.append(self.summary(child.name))
+        return sorted(result, key=lambda w: w["created_at"])
+
+    def list_documents(self, wid: str) -> list[dict]:
+        with self.lock(wid):
+            return [dict(d) for d in self._load(wid).documents.values()]
+
+    def stage(self, wid: str, doc_id: str) -> Path:
+        with self.lock(wid):
+            self._load(wid)
+            name = f"{doc_id}.pdf"
+            self._pending.setdefault(wid, set()).add(name)
+            return self.path(wid) / "pdfs" / name
+
+    def discard(self, wid: str, doc_id: str) -> None:
+        with self.lock(wid):
+            self._pending.get(wid, set()).discard(f"{doc_id}.pdf")
+            state = self._load(wid)
+            if doc_id not in state.documents:
+                try:
+                    (self.path(wid) / "pdfs" / f"{doc_id}.pdf").unlink(missing_ok=True)
+                except OSError:
+                    logger.warning("Could not remove unused PDF in workspace %s", wid)
+
+    # ── Jobs ────────────────────────────────────────────────────────────────
+
+    def create_job(self, wid: str, uploads: list[dict]) -> dict:
+        job = {
+            "id": uuid.uuid4().hex,
+            "workspace_id": wid,
+            "status": "queued",
+            "stage": "queued",
+            "progress": 0,
+            "current_file": None,
+            "total_files": len(uploads),
+            "completed_files": 0,
+            "documents": [],
+            "duplicates": [],
+            "errors": [],
+        }
+        with self._guard:
+            # Bound memory by dropping the oldest finished jobs.
+            finished = [
+                k for k, v in self.jobs.items()
+                if v["status"] not in ("queued", "running")
+            ]
+            for key in finished[: max(0, len(finished) - 99)]:
+                del self.jobs[key]
+            self.jobs[job["id"]] = job
+        return self.get_job(wid, job["id"])
+
+    def get_job(self, wid: str, job_id: str) -> dict:
+        self.path(wid)
+        with self._guard:
+            job = self.jobs.get(job_id)
+            if job is None or job["workspace_id"] != wid:
+                raise WorkspaceError(404, "Indexing job not found.")
+            return json.loads(json.dumps(job))
+
+    def _update(self, job_id: str, **changes) -> None:
+        with self._guard:
+            self.jobs[job_id].update(changes)
+
+    def _append(self, job_id: str, key: str, value: dict) -> None:
+        with self._guard:
+            self.jobs[job_id][key].append(value)
+
+    def run_job(self, wid: str, job_id: str, uploads: list[dict]) -> dict:
+        self._update(job_id, status="running")
+        total = max(1, len(uploads))
+        try:
+            for i, upload in enumerate(uploads):
+                doc_id = upload["id"]
+
+                def report(stage: str, fraction: float, i=i) -> None:
+                    self._update(
+                        job_id,
+                        stage=stage,
+                        progress=int(100 * (i + fraction) / total),
+                    )
+
+                self._update(job_id, current_file=upload["filename"])
+                try:
+                    document, duplicate = self._index_upload(wid, upload, report)
+                    if duplicate:
+                        self._append(job_id, "duplicates", document)
+                    else:
+                        self._append(job_id, "documents", document)
+                except WorkspaceError as exc:
+                    self._append(job_id, "errors", {
+                        "filename": upload["filename"],
+                        "status": exc.status,
+                        "detail": exc.message,
+                    })
+                except Exception as exc:
+                    logger.error(
+                        "Indexing failed in workspace %s (%s)", wid, type(exc).__name__
+                    )
+                    self._append(job_id, "errors", {
+                        "filename": upload["filename"],
+                        "status": 500,
+                        "detail": "Indexing failed. Check that the local embedding model is available.",
+                    })
+                finally:
+                    self.discard(wid, doc_id)
+                self._update(job_id, completed_files=i + 1)
+                report("indexed", 1.0)
+        finally:
+            for upload in uploads:
+                self.discard(wid, upload["id"])
+
+        with self._guard:
+            job = self.jobs[job_id]
+            if job["errors"]:
+                status = (
+                    "completed_with_errors"
+                    if job["documents"] or job["duplicates"]
+                    else "failed"
+                )
+            else:
+                status = "completed"
+            job.update(status=status, stage="done", progress=100, current_file=None)
+        return self.get_job(wid, job_id)
+
+    def _duplicate(self, state: WorkspaceState, file_hash: str) -> dict | None:
+        for document in state.documents.values():
+            if document["file_hash"] == file_hash:
+                return dict(document)
+        return None
+
+    def _index_upload(self, wid: str, upload: dict, report) -> tuple[dict, bool]:
+        doc_id = upload["id"]
+        filename = upload["filename"]
+        path = self.path(wid) / "pdfs" / f"{doc_id}.pdf"
+
+        hasher = hashlib.sha256()
+        with open(path, "rb") as handle:
+            for block in iter(lambda: handle.read(1024 * 1024), b""):
+                hasher.update(block)
+        file_hash = hasher.hexdigest()
+
+        with self.lock(wid):
+            duplicate = self._duplicate(self._load(wid), file_hash)
+            if duplicate:
+                return duplicate, True
+
+        report("parsing", 0.1)
+        with _MODEL_LOCK:
+            try:
+                with open(path, "rb") as handle:
+                    head = handle.read(1024)
+                if b"%PDF-" not in head:
+                    raise WorkspaceError(422, "Uploaded file is not a valid PDF.")
+                try:
+                    with pymupdf.open(str(path)) as pdf:
+                        if pdf.needs_pass or pdf.is_encrypted:
+                            raise WorkspaceError(422, "PDF is encrypted or password-protected.")
+                        if pdf.page_count > MAX_PDF_PAGES:
+                            raise WorkspaceError(
+                                413, f"Document exceeds the {MAX_PDF_PAGES}-page limit."
+                            )
+                except WorkspaceError:
+                    raise
+                except Exception:
+                    raise WorkspaceError(422, "PDF is corrupted or unreadable.") from None
+
+                parsed = parse_document(path, extract_images=False)
+                report("chunking", 0.35)
+                chunks = chunk_document(parsed)
+            except (DocumentParseError, UnsupportedFileTypeError, OCREngineError) as exc:
+                reason = (getattr(exc, "details", {}) or {}).get("reason")
+                messages = {
+                    "encrypted": "PDF is encrypted or password-protected.",
+                    "not_pdf": "Uploaded file is not a valid PDF.",
+                    "corrupt": "PDF is corrupted or unreadable.",
+                }
+                raise WorkspaceError(
+                    422, messages.get(reason, "Could not extract text from this PDF.")
+                ) from None
+
+        if not chunks:
+            if parsed.doc_metadata.get("ocr_unavailable"):
+                raise WorkspaceError(
+                    422,
+                    "Document produced zero chunks and no OCR engine is available. "
+                    "Install Tesseract or EasyOCR, or upload a text PDF.",
+                )
+            raise WorkspaceError(422, "Document produced zero chunks. It may be empty or image-only.")
+
+        for chunk in chunks:
+            page = chunk.metadata.get("page_number")
+            chunk.chunk_id = f"{doc_id}_p{page}_{chunk.metadata.get('chunk_index', 0)}"
+            chunk.metadata.update({
+                "chunk_id": chunk.chunk_id,
+                "source": filename,
+                "doc_id": doc_id,
+                "workspace_id": wid,
+                "file_hash": file_hash,
+                "pipeline_version": PIPELINE_VERSION,
+            })
+
+        vectors = []
+        batch_size = 16
+        for start in range(0, len(chunks), batch_size):
+            report("embedding", 0.4 + 0.5 * start / len(chunks))
+            with _MODEL_LOCK:
+                vectors.append(np.asarray(
+                    embed_chunks(chunks[start:start + batch_size], show_progress=False),
+                    dtype=np.float32,
+                ))
+        matrix = np.ascontiguousarray(np.vstack(vectors), dtype=np.float32)
+
+        report("saving", 0.92)
+        document = {
+            "id": doc_id,
+            "workspace_id": wid,
+            "filename": filename,
+            "file_hash": file_hash,
+            "size_bytes": path.stat().st_size,
+            "total_pages": parsed.total_pages,
+            "total_chunks": len(chunks),
+            "ocr_pages": parsed.doc_metadata.get("ocr_pages", 0),
+            "created_at": now(),
+            "pipeline_version": PIPELINE_VERSION,
+        }
+        page_records = [
+            {
+                "page_number": page.page_number,
+                "text": page.normalized_text,
+                "raw_text": page.raw_text,
+                "ocr_engine": page.metadata.get("ocr_engine"),
+                "ocr_confidence": page.metadata.get("ocr_confidence"),
+            }
+            for page in parsed.pages
+        ]
+
+        with self.lock(wid):
+            state = self._load(wid)
+            duplicate = self._duplicate(state, file_hash)
+            if duplicate:
+                return duplicate, True
+            index = state.index.clone()
+            index._store.add(chunks, matrix)
+            documents = {**state.documents, doc_id: document}
+            pages = {**state.pages, doc_id: page_records}
+            self._commit(wid, state, index, documents, pages)
+            self._pending.get(wid, set()).discard(path.name)
+        return dict(document), False
+
+    def delete_document(self, wid: str, doc_id: str) -> dict:
+        with self.lock(wid):
+            state = self._load(wid)
+            if doc_id not in state.documents:
+                raise WorkspaceError(404, "Document not found.")
+            index = state.index.select(lambda r: r.get("doc_id") != doc_id)
+            removed = state.index.total_vectors - index.total_vectors
+            documents = {k: v for k, v in state.documents.items() if k != doc_id}
+            pages = {k: v for k, v in state.pages.items() if k != doc_id}
+            self._commit(wid, state, index, documents, pages)
+            return {"status": "deleted", "id": doc_id, "removed_chunks": removed}
+
+    def resolve_documents(self, state: WorkspaceState, doc_ids: list[str] | None) -> list[str]:
+        if doc_ids is None:
+            return list(state.documents)
+        selected = list(dict.fromkeys(doc_ids))
+        if not selected:
+            raise WorkspaceError(400, "Select at least one document.")
+        if any(doc_id not in state.documents for doc_id in selected):
+            raise WorkspaceError(404, "One or more documents were not found in this workspace.")
+        return selected
+
+    def retrieve(
+        self,
+        wid: str,
+        query: str,
+        doc_ids: list[str] | None,
+        top_k: int,
+        threshold: float,
+    ):
+        with self.lock(wid):
+            state = self._load(wid)
+            selected = self.resolve_documents(state, doc_ids)
+            if not selected:
+                raise WorkspaceError(409, "This workspace is empty. Upload a PDF first.")
+            allowed = set(selected)
+            # Filter before ranking so unselected documents cannot consume candidates.
+            index = state.index.select(
+                lambda r: r.get("workspace_id") == wid and r.get("doc_id") in allowed
+            )
+        chunks = index.query(query, top_k=top_k, score_threshold=threshold)
+        chunks = [
+            c for c in chunks
+            if c.metadata.get("workspace_id") == wid and c.metadata.get("doc_id") in allowed
+        ]
+        return chunks, selected, index.reranking_active
+
+    def ensure_documents(self, wid: str, doc_ids: list[str]) -> None:
+        with self.lock(wid):
+            state = self._load(wid)
+            if any(doc_id not in state.documents for doc_id in doc_ids):
+                raise WorkspaceError(
+                    409, "A document was deleted while answering. Please ask again."
+                )

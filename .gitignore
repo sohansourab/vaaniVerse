@@ -26,3 +26,8 @@ eval/*.log
 interview.md
 summary.md
 
+
+# V2 local workspaces and frontend builds
+/workspaces/
+**/node_modules/
+**/dist/
