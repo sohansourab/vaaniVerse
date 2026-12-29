@@ -4,6 +4,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+import threading
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
@@ -11,7 +12,7 @@ from pathlib import Path
 from typing import Literal
 
 import httpx
-from fastapi import APIRouter, Depends, FastAPI, File, Form, Query, Request, UploadFile
+from fastapi import APIRouter, Depends, FastAPI, File, Form, Header, Query, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
@@ -39,6 +40,30 @@ from reasoning.prompter import build_no_result_prompt, build_prompt
 from reasoning.verify import verify_answer
 
 logger = logging.getLogger(__name__)
+
+SESSION_COOKIE = "vv_session"
+SESSION_RE = re.compile(r"^[0-9a-f]{32}$")
+
+
+def _flag_on(name: str) -> bool:
+    return os.getenv(name, "off").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def session_isolation_enabled() -> bool:
+    return _flag_on("V2_SESSION_ISOLATION")
+
+
+def public_demo_enabled() -> bool:
+    return _flag_on("V2_PUBLIC_DEMO")
+
+
+def require_v2_api_key(
+    x_api_key: str | None = Header(default=None, alias="X-API-Key"),
+) -> None:
+    """Require the deployment key unless this process is a public demo."""
+    if public_demo_enabled():
+        return
+    security.require_api_key(x_api_key)
 
 MAX_FILES_PER_UPLOAD = 20
 DEFAULT_ORIGINS = [
@@ -229,7 +254,24 @@ def create_app(root: Path | str | None = None) -> FastAPI:
         root or os.getenv("VAANIVERSE_WORKSPACES_DIR") or (BASE_DIR / "workspaces")
     )
     manager = WorkspaceManager(workspace_root)
+    session_managers: dict[str, WorkspaceManager] = {}
+    session_guard = threading.Lock()
     executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vaaniverse-index")
+
+    def manager_for_session(session_id: str) -> WorkspaceManager:
+        if not SESSION_RE.fullmatch(session_id):
+            raise WorkspaceError(404, "Workspace not found.")
+        with session_guard:
+            cached = session_managers.get(session_id)
+            if cached is None:
+                cached = WorkspaceManager(workspace_root / "sessions" / session_id)
+                session_managers[session_id] = cached
+            return cached
+
+    def current_manager(request: Request) -> WorkspaceManager:
+        if not session_isolation_enabled():
+            return manager
+        return manager_for_session(request.state.vv_session)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -264,10 +306,29 @@ def create_app(root: Path | str | None = None) -> FastAPI:
             response.headers["Cache-Control"] = "no-store"
         return response
 
+    @app.middleware("http")
+    async def bind_browser_session(request: Request, call_next):
+        if not session_isolation_enabled():
+            return await call_next(request)
+        supplied = request.cookies.get(SESSION_COOKIE, "")
+        session_id = supplied if SESSION_RE.fullmatch(supplied) else uuid.uuid4().hex
+        request.state.vv_session = session_id
+        response = await call_next(request)
+        if supplied != session_id:
+            response.set_cookie(
+                SESSION_COOKIE,
+                session_id,
+                httponly=True,
+                samesite="lax",
+                secure=request.url.scheme == "https",
+                path="/",
+            )
+        return response
+
     app.add_middleware(
         CORSMiddleware,
         allow_origins=origins,
-        allow_credentials=False,
+        allow_credentials=True,
         allow_methods=["GET", "POST", "DELETE", "PATCH", "OPTIONS"],
         allow_headers=["Content-Type", "X-API-Key"],
     )
@@ -294,7 +355,7 @@ def create_app(root: Path | str | None = None) -> FastAPI:
             content={"detail": "The document pipeline failed. Check the local models and try again."},
         )
 
-    router = APIRouter(prefix="/api", dependencies=[Depends(security.require_api_key)])
+    router = APIRouter(prefix="/api", dependencies=[Depends(require_v2_api_key)])
 
     @router.get("/health")
     def health():
@@ -355,24 +416,25 @@ def create_app(root: Path | str | None = None) -> FastAPI:
             file.file.close()
 
     @router.post("/workspaces", status_code=201)
-    def create_workspace(body: WorkspaceCreate):
-        return manager.create(body.name)
+    def create_workspace(body: WorkspaceCreate, request: Request):
+        return current_manager(request).create(body.name)
 
     @router.get("/workspaces")
-    def list_workspaces():
-        return {"workspaces": manager.list_workspaces()}
+    def list_workspaces(request: Request):
+        return {"workspaces": current_manager(request).list_workspaces()}
 
     @router.get("/workspaces/{wid}/documents")
-    def list_documents(wid: str):
-        return {"workspace_id": wid, "documents": manager.list_documents(wid)}
+    def list_documents(wid: str, request: Request):
+        return {"workspace_id": wid, "documents": current_manager(request).list_documents(wid)}
 
     @router.post("/workspaces/{wid}/documents")
     async def upload_documents(
         wid: str,
+        request: Request,
         files: list[UploadFile] = File(...),
         background: bool = Query(default=False),
     ):
-        manager.path(wid)
+        current_manager(request).path(wid)
         if not files:
             raise WorkspaceError(400, "Upload at least one PDF.")
         if len(files) > MAX_FILES_PER_UPLOAD:
@@ -386,7 +448,7 @@ def create_app(root: Path | str | None = None) -> FastAPI:
                 if file.size is not None and file.size > max_bytes:
                     raise WorkspaceError(413, f"{filename} exceeds the {MAX_UPLOAD_MB} MB limit.")
                 doc_id = uuid.uuid4().hex
-                path = manager.stage(wid, doc_id)
+                path = current_manager(request).stage(wid, doc_id)
                 uploads.append({"id": doc_id, "filename": filename})
                 written = 0
                 with open(path, "wb") as handle:
@@ -404,18 +466,18 @@ def create_app(root: Path | str | None = None) -> FastAPI:
                     raise WorkspaceError(422, f"{filename} is empty.")
         except BaseException:
             for upload in uploads:
-                manager.discard(wid, upload["id"])
+                current_manager(request).discard(wid, upload["id"])
             raise
         finally:
             for file in files:
                 await file.close()
 
-        job = manager.create_job(wid, uploads)
+        job = current_manager(request).create_job(wid, uploads)
         if background:
-            executor.submit(manager.run_job, wid, job["id"], uploads)
+            executor.submit(current_manager(request).run_job, wid, job["id"], uploads)
             return JSONResponse(status_code=202, content=job)
 
-        result = await run_in_threadpool(manager.run_job, wid, job["id"], uploads)
+        result = await run_in_threadpool(current_manager(request).run_job, wid, job["id"], uploads)
         if result["status"] == "failed":
             first = result["errors"][0]
             return JSONResponse(
@@ -425,26 +487,27 @@ def create_app(root: Path | str | None = None) -> FastAPI:
         return result
 
     @router.get("/workspaces/{wid}/jobs/{job_id}")
-    def get_job(wid: str, job_id: str):
-        return manager.get_job(wid, job_id)
+    def get_job(wid: str, job_id: str, request: Request):
+        return current_manager(request).get_job(wid, job_id)
 
     @router.delete("/workspaces/{wid}/documents/{doc_id}")
-    def delete_document(wid: str, doc_id: str):
-        return manager.delete_document(wid, doc_id)
+    def delete_document(wid: str, doc_id: str, request: Request):
+        return current_manager(request).delete_document(wid, doc_id)
 
     @router.get("/workspaces/{wid}/documents/{doc_id}/pages")
-    def list_pages(wid: str, doc_id: str):
-        return manager.list_pages(wid, doc_id)
+    def list_pages(wid: str, doc_id: str, request: Request):
+        return current_manager(request).list_pages(wid, doc_id)
 
     @router.get("/workspaces/{wid}/documents/{doc_id}/pages/{page_num}")
     def get_page(
         wid: str,
         doc_id: str,
         page_num: int,
+        request: Request,
         format: Literal["json", "png", "text"] = Query(default="json"),
         chunk_id: str | None = Query(default=None, max_length=200),
     ):
-        result = manager.get_page(
+        result = current_manager(request).get_page(
             wid,
             doc_id,
             page_num,
@@ -457,11 +520,11 @@ def create_app(root: Path | str | None = None) -> FastAPI:
         return result
 
     @router.patch("/workspaces/{wid}/documents/{doc_id}/pages/{page_num}")
-    def update_page(wid: str, doc_id: str, page_num: int, body: PageUpdate):
-        return manager.update_page(wid, doc_id, page_num, body.text)
+    def update_page(wid: str, doc_id: str, page_num: int, body: PageUpdate, request: Request):
+        return current_manager(request).update_page(wid, doc_id, page_num, body.text)
 
     @router.post("/workspaces/{wid}/ask")
-    def ask(wid: str, body: AskRequest):
+    def ask(wid: str, body: AskRequest, request: Request):
         script = detect_script(body.question)
         normalized = normalize(body.question, transliterate=True)
         if not normalized:
@@ -480,7 +543,7 @@ def create_app(root: Path | str | None = None) -> FastAPI:
                 installed = status["models"]
                 if installed and OLLAMA_MODEL not in installed and f"{OLLAMA_MODEL}:latest" not in installed:
                     expansion_model = installed[0]
-        chunks, selected, reranked = manager.retrieve(
+        chunks, selected, reranked = current_manager(request).retrieve(
             wid, normalized, body.doc_ids, body.top_k, threshold,
             original_query=body.question,
             expansion_model=expansion_model,
@@ -523,7 +586,7 @@ def create_app(root: Path | str | None = None) -> FastAPI:
 
         package = build_prompt(normalized, chunks, script, history=history)
         response, key = generate_answer(package, body)
-        manager.ensure_documents(wid, selected)
+        current_manager(request).ensure_documents(wid, selected)
 
         sources = []
         for i, chunk in enumerate(package.context_chunks, start=1):

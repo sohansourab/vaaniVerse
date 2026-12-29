@@ -29,6 +29,7 @@ export async function request(path, { method = "GET", body } = {}) {
   try {
     response = await fetch(`/api${path}`, {
       method,
+      credentials: "include",
       headers: headers(body === undefined ? {} : { "Content-Type": "application/json" }),
       body: body === undefined ? undefined : JSON.stringify(body),
     });
@@ -44,6 +45,7 @@ export function uploadFiles(wid, files, onProgress) {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open("POST", `/api/workspaces/${wid}/documents?background=true`);
+    xhr.withCredentials = true;
     for (const [key, value] of Object.entries(headers())) {
       xhr.setRequestHeader(key, value);
     }
@@ -72,6 +74,7 @@ export async function pullModel(model, onProgress, signal) {
   try {
     response = await fetch("/api/ollama/pull", {
       method: "POST",
+      credentials: "include",
       headers: headers({ "Content-Type": "application/json" }),
       body: JSON.stringify({ model }),
       signal,
@@ -131,6 +134,7 @@ export async function transcribeAudio(blob, language, signal) {
   try {
     response = await fetch("/api/transcribe", {
       method: "POST",
+      credentials: "include",
       headers: headers(),
       body: form,
       signal,

@@ -82,7 +82,23 @@ tailscale serve --https=443 off
 
 Then clear `VAANIVERSE_PUBLIC_HOST` in `.env.deploy` and restart the deployment.
 
-For a VPS, put an HTTPS reverse proxy such as Caddy in front of `127.0.0.1:8080`, set `VAANIVERSE_PUBLIC_HOST` to your domain, and restrict access further with the proxy. V2 is designed for a single user: everyone with the shared API key can access all workspaces.
+For a VPS, put an HTTPS reverse proxy such as Caddy in front of `127.0.0.1:8080`, set `VAANIVERSE_PUBLIC_HOST` to your domain, and restrict access further with the proxy. With the default settings, V2 is a single-user app: everyone who can open it shares the same workspaces.
+
+To share one link without exposing your own PDFs, turn on browser session isolation before starting the launcher:
+
+```bash
+V2_SESSION_ISOLATION=on python scripts/deploy_v2.py native --tailscale
+```
+
+On PowerShell:
+
+```powershell
+$env:V2_SESSION_ISOLATION="on"; python scripts/deploy_v2.py native --tailscale
+```
+
+Each browser then receives an HttpOnly `vv_session` cookie and sees only the workspaces created in `workspaces/sessions/<session>/`. Your existing `workspaces/` libraries stay hidden. The launcher still configures Tailscale Serve. If you publish that address with Tailscale Funnel, leave isolation on.
+
+`VANIVERSE_API_KEY` stays required. Set `V2_PUBLIC_DEMO=on` only when Funnel visitors should use the app without that key.
 
 ## Settings
 
@@ -94,6 +110,8 @@ For a VPS, put an HTTPS reverse proxy such as Caddy in front of `127.0.0.1:8080`
 | `VAANIVERSE_PUBLIC_HOST` | empty | HTTPS hostname used to reach the app remotely |
 | `VAANIVERSE_DOWNLOAD_MODELS` | `true` | Download missing models at startup; set to `false` to require all models to exist |
 | `V2_QUERY_EXPANSION` | `llm` | Query expansion mode |
+| `V2_SESSION_ISOLATION` | `off` | Set to `on` to give each browser its own workspaces |
+| `V2_PUBLIC_DEMO` | `off` | Set to `on` to allow visitors without `VANIVERSE_API_KEY` |
 
 ## Backups and migration
 
