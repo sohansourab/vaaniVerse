@@ -7,7 +7,7 @@ The current application lives on the **`main`** branch. It is a private FastAPI 
 ## Features
 
 - **Private workspaces:** Each workspace stores its own FAISS and BM25 indexes and document manifests under `workspaces/`.
-- **Multilingual hybrid search:** Combines `BAAI/bge-m3` embeddings and BM25 with local bilingual query expansion. On the [evaluation set](docs/EVALUATION.md), recall@5 improved from **43.24% to 54.05%**.
+- **Multilingual hybrid search:** Combines `BAAI/bge-m3` embeddings and BM25 with local bilingual query expansion. On the cleaned [evaluation set](docs/EVALUATION.md) of 37 in-corpus questions, measured on the 28-page `Who_Am_I_Telugu.pdf`, recall@5 is **94.59%**.
 - **Interactive source viewer and OCR review:** View original PDF pages with highlighted citations, filter pages that need review, and edit and re-index individual pages.
 - **Local LLM management:** Check Ollama's status, switch between installed models, and download models such as `qwen3.5:4b` from the sidebar.
 - **Offline voice input:** Optional on-device [`TelegramMessenger/TinyASR`](https://github.com/dkaraush/tinyasr) speech recognition for Telugu, English, Tamil, Kannada, and Malayalam, using Silero VAD. The app works normally when TinyASR is not installed.

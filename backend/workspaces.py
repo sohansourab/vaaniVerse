@@ -225,10 +225,29 @@ class WorkspaceIndex(VectorStore):
     ):
         if self.total_vectors == 0:
             return []
+        from retrieval import v2_reranker
+        from retrieval.v2_retrieval import fusion_mode, rrf_search
+
         with _MODEL_LOCK:
-            reranking = self._reranking_active()
+            self._last_v2_reranked = False
+            use_v2_reranker = v2_reranker.enabled()
+            v2_loaded = use_v2_reranker and v2_reranker.get_model() is not None
+            reranking = False if use_v2_reranker else self._reranking_active()
             count = max(top_k, RERANK_CANDIDATES, HYBRID_CANDIDATES) if reranking else top_k
-            if expanded_queries:
+            if v2_loaded:
+                count = max(top_k, v2_reranker.candidate_count())
+            if fusion_mode() == "rrf":
+                results = rrf_search(
+                    self,
+                    query_text,
+                    expanded_queries,
+                    count,
+                    score_threshold,
+                    filter_by,
+                    embedder=embed_query,
+                    expansion_weight=env_float("V2_QUERY_EXPANSION_WEIGHT", 1.0, 0.0, 2.0),
+                )
+            elif expanded_queries:
                 results = self.expanded_hybrid_search(
                     query_text,
                     expanded_queries,
@@ -245,6 +264,9 @@ class WorkspaceIndex(VectorStore):
                     query_text, query_vector, count, score_threshold, filter_by,
                     alpha=env_float("V2_HYBRID_ALPHA", 0.8, 0.0, 1.0),
                 )
+            if v2_loaded and results:
+                results, self._last_v2_reranked = v2_reranker.rerank(query_text, results, top_k)
+                return results[:top_k]
             if reranking and results:
                 # The existing reranker records `score` as the dense score.
                 dense_scores = {c.chunk_id: c.retrieval_score for c in results}
@@ -254,6 +276,14 @@ class WorkspaceIndex(VectorStore):
                 for chunk in results:
                     chunk.retrieval_score = dense_scores[chunk.chunk_id]
             return results[:top_k]
+
+    @property
+    def reranking_active(self) -> bool:
+        from retrieval import v2_reranker
+
+        if v2_reranker.enabled():
+            return bool(getattr(self, "_last_v2_reranked", False))
+        return super().reranking_active
 
     def save_to(self, directory: Path) -> None:
         bm25 = self._bm25_index()

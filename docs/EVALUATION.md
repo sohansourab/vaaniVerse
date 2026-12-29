@@ -3,12 +3,41 @@
 Measured results for the VāṇiVerse retrieval and generation pipeline. Every number on this page
 came from a script in this repository, run against the local stack — none are estimated.
 
-**Headline:** retrieval finds an answer-bearing page for **91.9%** of in-corpus questions (6.1× the
-random baseline), and the relevance gate refuses **15 of 16** out-of-domain questions before the LLM
-is ever called — the one exception is a near-miss "who is the author" probe that scores just over the
-Telugu cutoff. The retrieval stage answers in **~295 ms**. The weak points remain the 3B local
-model's generation quality and the bluntness of a similarity cutoff. Romanized-Telugu retrieval rose
-from **60% to 100%** after the transliteration fix — see [§5](#5-change-log).
+**Headline:** on the cleaned 37-question set for the 28-page `Who_Am_I_Telugu.pdf`, default retrieval
+finds an answer-bearing page in the top 5 for **94.59%** of questions. Recall@10 and Recall@20 are
+both **100%**. The sections below keep the earlier measurements, including the 33-page study and the
+54.05% result that used page labels written for a different document.
+
+## Current measurement — cleaned gold set
+
+Measured on the original 26-chunk index of the 28-page `Who_Am_I_Telugu.pdf`. Configuration: weighted
+fusion, `V2_RERANKER=off`, local LLM query expansion with `qwen3.5:4b`. All 37 in-corpus questions
+used an LLM expansion. Latency includes query expansion. The default remains weighted fusion with
+the reranker off.
+
+| Split | n | Recall@5 | Recall@10 | Recall@20 | MRR | Avg latency (s) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Overall | 37 | **94.59%** | **100.00%** | **100.00%** | **0.745** | **4.70** |
+| Telugu | 21 | 100.00% | 100.00% | 100.00% | 0.835 | 4.45 |
+| Tenglish | 8 | 75.00% | 100.00% | 100.00% | 0.626 | 4.95 |
+| English | 8 | 100.00% | 100.00% | 100.00% | 0.629 | 5.11 |
+
+The two Recall@5 misses are both inside the top 10: `t18` (`jnanadrishti ante emiti?`, page 27 at
+rank 6) and `r07` (`eruka ante emiti ani cheppandi?`, page 8 at rank 7).
+
+`eval/gold_qa.jsonl` was relabeled against the extracted text of this 28-page PDF. Each item now has
+`language` and `script` tags. Nine labels already pointed at an answering page, twelve pointed at the
+wrong page, and sixteen asked about topics this book does not contain; those sixteen were replaced
+with questions the PDF does answer. The previous file is kept locally as `eval/gold_qa.previous.jsonl`
+and is not part of the repository.
+
+On the previous mismatched labels, Recall@5 was 54.05%. RRF, the optional cross-encoder, and
+contextual chunking each scored lower on that set, and each page of this PDF already fits in one
+chunk, so weighted fusion with the reranker off stayed the default.
+
+```bash
+.venv/Scripts/python -m eval.run_v2_eval --mode llm --diagnostics --out eval/v2_diagnostics.json
+```
 
 ---
 
@@ -371,7 +400,7 @@ These move no retrieval number above, but they change observable behaviour.
 
 ### V2 Phase 2 — bilingual query expansion
 
-The current persisted index contains **26 chunks**. All 53 questions in `eval/gold_qa.jsonl` were run offline with a retrieval threshold of 0 and the cross-encoder disabled. Accuracy is measured on the 37 in-corpus questions. Latency includes query expansion.
+This older run used page labels that do not match the 28-page PDF. The current result is [above](#current-measurement--cleaned-gold-set). The persisted index contains **26 chunks**. All 53 questions in the previous `eval/gold_qa.jsonl` were run offline with a retrieval threshold of 0 and the cross-encoder disabled. Accuracy was measured on the 37 in-corpus questions. Latency includes query expansion.
 
 | Configuration | Recall@5 | MRR | Precision@5 | Latency p50 | Latency p95 |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -432,7 +461,9 @@ The source PDF is not in the repository, so bootstrap a corpus first:
 ```
 
 `scripts/load_sample.py` fetches a **different** book from the one measured here, so its numbers will
-not match this page. The corpus-specific results reproduce only with the original 33-page document.
+not match this page. The current 94.59% result reproduces only with the indexed 28-page
+`Who_Am_I_Telugu.pdf` and the cleaned `eval/gold_qa.jsonl`. The older tables on this page describe
+earlier corpora and the previous gold labels.
 
 ```bash
 # start the API (loads BGE-M3 + FAISS)

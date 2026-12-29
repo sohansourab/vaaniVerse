@@ -333,6 +333,47 @@ def _llm_translate(raw: str, model: str) -> str:
     return result
 
 
+def _complete_tenglish(query: str, raw: str, expansion: Expansion) -> Expansion:
+    """Keep the user's Tenglish and both bilingual rewrites for RRF."""
+    from ingestion.normalizer import transliterate_roman_to_telugu
+
+    script = detect_script(raw)
+    tenglish = script == "mixed" or (script == "roman" and not is_english_query(raw))
+    if not tenglish or expansion.method == "off":
+        return expansion
+
+    original = normalize(raw, transliterate=False)
+    fallback = deterministic_expansion(query, raw)
+    candidates = list(expansion.queries)
+
+    telugu = [q for q in [*candidates, *fallback] if detect_script(q) == "telugu"]
+    if not telugu and detect_script(query) != "telugu":
+        telugu = [transliterate_roman_to_telugu(original)]
+
+    english = [
+        q for q in [*candidates, *fallback]
+        if detect_script(q) == "roman"
+        and q.strip().casefold() != original.strip().casefold()
+    ]
+    if not english:
+        base = telugu[0] if telugu else query
+        translated = _telugu_to_english(base)
+        if translated != base:
+            english = [translated]
+
+    required = [original]
+    if telugu:
+        required.append(telugu[0])
+    if english:
+        required.append(english[0])
+
+    # Preserve the original expansion order while guaranteeing required variants.
+    return Expansion(
+        _dedupe(query, [*candidates, *required], limit=len(candidates) + len(required)),
+        expansion.method,
+    )
+
+
 def expand_query(
     query: str,
     *,
@@ -341,6 +382,24 @@ def expand_query(
     mode: str | None = None,
 ) -> Expansion:
     """Return alternate search queries, excluding the original query itself."""
+    from retrieval.v2_retrieval import fusion_mode
+
+    expansion = _expand_query(
+        query, original_query=original_query, model=model, mode=mode
+    )
+    if fusion_mode() == "rrf":
+        raw = (original_query or query).strip()
+        return _complete_tenglish(query, raw, expansion)
+    return expansion
+
+
+def _expand_query(
+    query: str,
+    *,
+    original_query: str | None = None,
+    model: str | None = None,
+    mode: str | None = None,
+) -> Expansion:
     selected = expansion_mode() if mode is None else mode
     if selected == "off":
         return Expansion([], "off")

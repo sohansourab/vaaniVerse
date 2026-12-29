@@ -1,53 +1,53 @@
-{"id": "t01", "language": "telugu", "in_corpus": true,  "expected_pages": [7],       "topic": "purpose of self-inquiry", "query": "నేను ఎవరు అనే ఆత్మ విచారణ లక్ష్యం ఏమిటి?"}
-{"id": "t02", "language": "telugu", "in_corpus": true,  "expected_pages": [7, 11, 15],  "topic": "true nature", "query": "నా నిజమైన స్వభావం ఏమిటి?"}
-{"id": "t03", "language": "telugu", "in_corpus": true,  "expected_pages": [7, 29],    "topic": "sat-chit-ananda", "query": "సత్-చిత్-ఆనందం అంటే ఏమిటి?"}
-{"id": "t04", "language": "telugu", "in_corpus": true,  "expected_pages": [7, 12, 19], "topic": "am I the body", "query": "నేను ఈ శరీరమా?"}
-{"id": "t05", "language": "telugu", "in_corpus": true,  "expected_pages": [8],        "topic": "pranamaya kosha", "query": "ప్రాణమయ కోశం అంటే ఏమిటి?"}
-{"id": "t06", "language": "telugu", "in_corpus": true,  "expected_pages": [8],        "topic": "manomaya kosha", "query": "మనోమయ కోశం అంటే ఏమిటి?"}
-{"id": "t07", "language": "telugu", "in_corpus": true,  "expected_pages": [9],        "topic": "vijnanamaya kosha", "query": "విజ్ఞానమయ కోశం అంటే ఏమిటి?"}
-{"id": "t08", "language": "telugu", "in_corpus": true,  "expected_pages": [10],        "topic": "anandamaya kosha", "query": "ఆనందమయ కోశం అంటే ఏమిటి?"}
-{"id": "t09", "language": "telugu", "in_corpus": true,  "expected_pages": [21],       "topic": "definition of awareness", "query": "ఎరుక అంటే ఏమిటి?"}
-{"id": "t10", "language": "telugu", "in_corpus": true,  "expected_pages": [23],       "topic": "awareness has no boundaries", "query": "ఎరుకకు సరిహద్దులు ఉన్నాయా?"}
-{"id": "t11", "language": "telugu", "in_corpus": true,  "expected_pages": [20],       "topic": "awareness in deep sleep", "query": "గాఢ నిద్రలో ఎరుక ఉంటుందా?"}
-{"id": "t12", "language": "telugu", "in_corpus": true,  "expected_pages": [27, 28],   "topic": "ocean and waves", "query": "మీరు అలలు కాదు, మీరు సముద్రం అనే ఉదాహరణ అర్థం ఏమిటి?"}
-{"id": "t13", "language": "telugu", "in_corpus": true,  "expected_pages": [27, 30],   "topic": "limited vs unlimited awareness", "query": "పరిమిత ఎరుక మరియు అపరిమిత ఎరుక మధ్య తేడా ఏమిటి?"}
-{"id": "t14", "language": "telugu", "in_corpus": true,  "expected_pages": [16, 17],   "topic": "knower and known", "query": "కర్త మరియు వస్తువు మధ్య నిజమైన విభజన ఉందా?"}
-{"id": "t15", "language": "telugu", "in_corpus": true,  "expected_pages": [12, 13],     "topic": "how to meditate", "query": "ధ్యానం ఎలా చేయాలి?"}
-{"id": "t16", "language": "telugu", "in_corpus": true,  "expected_pages": [18],       "topic": "three stages", "query": "ఆత్మ విచారణలో మూడు దశలు ఏమిటి?"}
-{"id": "t17", "language": "telugu", "in_corpus": true,  "expected_pages": [24],       "topic": "one awareness in all beings", "query": "సమస్త జీవులలో ఒకే ఎరుక ఉందా?"}
-{"id": "t18", "language": "telugu", "in_corpus": true,  "expected_pages": [35, 36],   "topic": "instant manifestation", "query": "తక్షణ వ్యక్తీకరణ అంటే ఏమిటి?"}
-{"id": "t19", "language": "telugu", "in_corpus": true,  "expected_pages": [29, 35],   "topic": "when duality disappears", "query": "ద్వంద్వం ఎప్పుడు అదృశ్యమవుతుంది?"}
-{"id": "t20", "language": "telugu", "in_corpus": true,  "expected_pages": [37, 38],   "topic": "abiding as awareness", "query": "అపరిమిత ఎరుకగా ఎలా ఉండాలి?"}
-{"id": "r01", "language": "roman",  "in_corpus": true,  "expected_pages": [7],        "topic": "who am I", "query": "nenu evaru?"}
-{"id": "r02", "language": "roman",  "in_corpus": true,  "expected_pages": [21],       "topic": "what is awareness", "query": "eruka ante emiti?"}
-{"id": "r03", "language": "roman",  "in_corpus": true,  "expected_pages": [20],       "topic": "awareness in deep sleep", "query": "ghadha nidralo eruka untunda?"}
-{"id": "r04", "language": "roman",  "in_corpus": true,  "expected_pages": [28, 31],   "topic": "ocean and waves", "query": "samudram mariyu alalu udaharana emiti?"}
-{"id": "r05", "language": "roman",  "in_corpus": true,  "expected_pages": [7, 11],     "topic": "true nature", "query": "nija svarupam ante emiti?"}
-{"id": "e01", "language": "english", "in_corpus": true, "expected_pages": [7],        "topic": "purpose of self-inquiry", "query": "What is the purpose of self-inquiry?"}
-{"id": "e02", "language": "english", "in_corpus": true, "expected_pages": [21],       "topic": "definition of awareness", "query": "What is awareness?"}
-{"id": "e03", "language": "english", "in_corpus": true, "expected_pages": [7, 12, 19], "topic": "body vs witness", "query": "Am I the body or the witness?"}
-{"id": "e04", "language": "english", "in_corpus": true, "expected_pages": [28, 31],   "topic": "ocean and waves", "query": "What is the ocean and waves analogy?"}
-{"id": "e05", "language": "english", "in_corpus": true, "expected_pages": [7, 29],    "topic": "sat-chit-ananda", "query": "What is sat-chit-ananda?"}
-{"id": "o01", "language": "english", "in_corpus": false, "expected_pages": [], "topic": "out-of-domain: politics", "query": "Who is the current Chief Minister of Andhra Pradesh?"}
-{"id": "o02", "language": "english", "in_corpus": false, "expected_pages": [], "topic": "out-of-domain: geography", "query": "What is the capital of Australia?"}
-{"id": "o03", "language": "english", "in_corpus": false, "expected_pages": [], "topic": "out-of-domain: cooking", "query": "How do I bake a chocolate cake?"}
-{"id": "o04", "language": "english", "in_corpus": false, "expected_pages": [], "topic": "out-of-domain: history", "query": "What year did the Second World War end?"}
-{"id": "o05", "language": "english", "in_corpus": false, "expected_pages": [], "topic": "out-of-domain: weather", "query": "What is the weather in Hyderabad today?"}
-{"id": "o06", "language": "english", "in_corpus": false, "expected_pages": [], "topic": "out-of-domain: book metadata (author not stated)", "query": "Who is the author of this book?"}
-{"id": "o07", "language": "english", "in_corpus": false, "expected_pages": [], "topic": "out-of-domain: book metadata (price not stated)", "query": "What is the price of this book?"}
-{"id": "o08", "language": "english", "in_corpus": false, "expected_pages": [], "topic": "out-of-domain: software", "query": "How do I install FAISS with pip?"}
-{"id": "o09", "language": "english", "in_corpus": false, "expected_pages": [], "topic": "out-of-domain: demographics", "query": "What is the population of Telangana?"}
-{"id": "o10", "language": "telugu",  "in_corpus": false, "expected_pages": [], "topic": "out-of-domain: geography in Telugu", "query": "భారతదేశ రాజధాని ఏమిటి?"}
-{"id": "t21", "language": "telugu",  "in_corpus": true,  "expected_pages": [7],        "topic": "purpose of self-inquiry (rephrase of t01)", "query": "ఆత్మ విచారణ ఎందుకు చేయాలి?"}
-{"id": "t22", "language": "telugu",  "in_corpus": true,  "expected_pages": [23],       "topic": "awareness has no boundaries (rephrase of t10)", "query": "ఎరుకకు హద్దులు ఉన్నాయా?"}
-{"id": "t23", "language": "telugu",  "in_corpus": true,  "expected_pages": [7, 12, 19], "topic": "not the body (rephrase of t04/e03)", "query": "నిజమైన నేను ఈ శరీరం కాదు అని ఎలా తెలుస్తుంది?"}
-{"id": "r06", "language": "roman",   "in_corpus": true,  "expected_pages": [7],        "topic": "who am I (rephrase of r01)", "query": "nenu evaru ani telusukovadam ela?"}
-{"id": "r07", "language": "roman",   "in_corpus": true,  "expected_pages": [21],       "topic": "what is awareness (rephrase of r02)", "query": "eruka ante emiti ani cheppandi?"}
-{"id": "e06", "language": "english", "in_corpus": true,  "expected_pages": [7],        "topic": "who am I (rephrase of e01)", "query": "Who am I, really?"}
-{"id": "e07", "language": "english", "in_corpus": true,  "expected_pages": [21],       "topic": "define awareness (rephrase of e02)", "query": "Define awareness in this teaching."}
-{"id": "o11", "language": "english", "in_corpus": false, "expected_pages": [], "topic": "out-of-domain near-miss: book metadata (ISBN not stated)", "query": "What is the ISBN of this book?"}
-{"id": "o12", "language": "english", "in_corpus": false, "expected_pages": [], "topic": "out-of-domain near-miss: book metadata (publisher not stated)", "query": "Who published this edition?"}
-{"id": "o13", "language": "telugu",  "in_corpus": false, "expected_pages": [], "topic": "out-of-domain near-miss: book metadata in Telugu (author not stated)", "query": "ఈ పుస్తకం రచయిత ఎవరు?"}
-{"id": "o14", "language": "english", "in_corpus": false, "expected_pages": [], "topic": "out-of-domain near-miss: software", "query": "How do I install PyTorch on Windows?"}
-{"id": "o15", "language": "english", "in_corpus": false, "expected_pages": [], "topic": "out-of-domain near-miss: demographics", "query": "What is the population of Andhra Pradesh?"}
-{"id": "o16", "language": "telugu",  "in_corpus": false, "expected_pages": [], "topic": "out-of-domain near-miss: weather in Telugu", "query": "ఈ రోజు హైదరాబాద్ వాతావరణం ఎలా ఉంది?"}
+{"id": "t01", "language": "telugu", "script": "telugu", "in_corpus": true, "expected_pages": [7], "topic": "purpose of self-inquiry", "query": "నేను ఎవరు అనే ఆత్మ విచారణ లక్ష్యం ఏమిటి?"}
+{"id": "t02", "language": "telugu", "script": "telugu", "in_corpus": true, "expected_pages": [8, 19], "topic": "true nature", "query": "నా నిజమైన స్వభావం ఏమిటి?"}
+{"id": "t03", "language": "telugu", "script": "telugu", "in_corpus": true, "expected_pages": [8], "topic": "sat-chit-ananda", "query": "సత్-చిత్-ఆనందం అంటే ఏమిటి?"}
+{"id": "t04", "language": "telugu", "script": "telugu", "in_corpus": true, "expected_pages": [7, 8], "topic": "am I the body", "query": "నేను ఈ శరీరమా?"}
+{"id": "t05", "language": "telugu", "script": "telugu", "in_corpus": true, "expected_pages": [9, 14], "topic": "nature of the mind", "query": "మనస్సు స్వరూపం ఏమిటి?"}
+{"id": "t06", "language": "telugu", "script": "telugu", "in_corpus": true, "expected_pages": [12], "topic": "how the mind is stilled", "query": "మనస్సు ఎట్లు అణగును?"}
+{"id": "t07", "language": "telugu", "script": "telugu", "in_corpus": true, "expected_pages": [11], "topic": "where the I-thought arises", "query": "నేను అనే తలపు శరీరంలో ఎక్కడ మొదట స్ఫురిస్తుంది?"}
+{"id": "t08", "language": "telugu", "script": "telugu", "in_corpus": true, "expected_pages": [15], "topic": "pranayama does not destroy the mind", "query": "ప్రాణాయామం మనస్సును నశింపజేస్తుందా?"}
+{"id": "t09", "language": "telugu", "script": "telugu", "in_corpus": true, "expected_pages": [8], "topic": "definition of awareness", "query": "ఎరుక అంటే ఏమిటి?"}
+{"id": "t10", "language": "telugu", "script": "telugu", "in_corpus": true, "expected_pages": [16], "topic": "when vasanas end", "query": "విషయవాసనలు ఎప్పుడు నశిస్తాయి?"}
+{"id": "t11", "language": "telugu", "script": "telugu", "in_corpus": true, "expected_pages": [17], "topic": "one mind, two kinds of vasanas", "query": "మంచి మనస్సు మరియు చెడ్డ మనస్సు వేరుగా ఉన్నాయా?"}
+{"id": "t12", "language": "telugu", "script": "telugu", "in_corpus": true, "expected_pages": [18, 22, 28], "topic": "definition of vairagya", "query": "వైరాగ్యం అంటే ఏమిటి?"}
+{"id": "t13", "language": "telugu", "script": "telugu", "in_corpus": true, "expected_pages": [21], "topic": "the best devotee", "query": "భక్తులలో ఉత్తమ భక్తుడు ఎవరు?"}
+{"id": "t14", "language": "telugu", "script": "telugu", "in_corpus": true, "expected_pages": [22], "topic": "guru shows the path", "query": "గురువు జీవుణ్ణి తానే ముక్తుణ్ణి చేయగలడా?"}
+{"id": "t15", "language": "telugu", "script": "telugu", "in_corpus": true, "expected_pages": [15, 16, 17, 25, 28], "topic": "how to meditate", "query": "ధ్యానం ఎలా చేయాలి?"}
+{"id": "t16", "language": "telugu", "script": "telugu", "in_corpus": true, "expected_pages": [24], "topic": "waking and dream", "query": "జాగ్రదవస్థకు స్వప్నానికి భేదం ఏమిటి?"}
+{"id": "t17", "language": "telugu", "script": "telugu", "in_corpus": true, "expected_pages": [25], "topic": "what happiness is", "query": "సుఖం అంటే ఏమిటి?"}
+{"id": "t18", "language": "roman", "script": "latin", "in_corpus": true, "expected_pages": [27], "topic": "jnana drishti", "query": "jnanadrishti ante emiti?"}
+{"id": "t19", "language": "english", "script": "latin", "in_corpus": true, "expected_pages": [28], "topic": "inquiry versus meditation", "query": "What is the difference between inquiry and meditation?"}
+{"id": "t20", "language": "telugu", "script": "telugu", "in_corpus": true, "expected_pages": [25, 28], "topic": "what liberation is", "query": "ముక్తి అంటే ఏమిటి?"}
+{"id": "r01", "language": "roman", "script": "latin", "in_corpus": true, "expected_pages": [7, 8], "topic": "who am I", "query": "nenu evaru?"}
+{"id": "r02", "language": "roman", "script": "latin", "in_corpus": true, "expected_pages": [8], "topic": "what is awareness", "query": "eruka ante emiti?"}
+{"id": "r03", "language": "roman", "script": "latin", "in_corpus": true, "expected_pages": [12], "topic": "how the mind is stilled", "query": "manassu ela anagutundi?"}
+{"id": "r04", "language": "roman", "script": "latin", "in_corpus": true, "expected_pages": [16], "topic": "ocean and waves", "query": "samudram mariyu alalu udaharana emiti?"}
+{"id": "r05", "language": "roman", "script": "latin", "in_corpus": true, "expected_pages": [8, 19], "topic": "true nature", "query": "nija svarupam ante emiti?"}
+{"id": "e01", "language": "english", "script": "latin", "in_corpus": true, "expected_pages": [7], "topic": "purpose of self-inquiry", "query": "What is the purpose of self-inquiry?"}
+{"id": "e02", "language": "english", "script": "latin", "in_corpus": true, "expected_pages": [8], "topic": "definition of awareness", "query": "What is awareness?"}
+{"id": "e03", "language": "english", "script": "latin", "in_corpus": true, "expected_pages": [7, 8, 9], "topic": "body vs witness", "query": "Am I the body or the witness?"}
+{"id": "e04", "language": "english", "script": "latin", "in_corpus": true, "expected_pages": [16], "topic": "ocean and waves", "query": "What is the ocean and waves analogy?"}
+{"id": "e05", "language": "english", "script": "latin", "in_corpus": true, "expected_pages": [8], "topic": "sat-chit-ananda", "query": "What is sat-chit-ananda?"}
+{"id": "o01", "language": "english", "script": "latin", "in_corpus": false, "expected_pages": [], "topic": "out-of-domain: politics", "query": "Who is the current Chief Minister of Andhra Pradesh?"}
+{"id": "o02", "language": "english", "script": "latin", "in_corpus": false, "expected_pages": [], "topic": "out-of-domain: geography", "query": "What is the capital of Australia?"}
+{"id": "o03", "language": "english", "script": "latin", "in_corpus": false, "expected_pages": [], "topic": "out-of-domain: cooking", "query": "How do I bake a chocolate cake?"}
+{"id": "o04", "language": "english", "script": "latin", "in_corpus": false, "expected_pages": [], "topic": "out-of-domain: history", "query": "What year did the Second World War end?"}
+{"id": "o05", "language": "english", "script": "latin", "in_corpus": false, "expected_pages": [], "topic": "out-of-domain: weather", "query": "What is the weather in Hyderabad today?"}
+{"id": "o06", "language": "english", "script": "latin", "in_corpus": false, "expected_pages": [], "topic": "out-of-domain: book metadata (author not stated)", "query": "Who is the author of this book?"}
+{"id": "o07", "language": "english", "script": "latin", "in_corpus": false, "expected_pages": [], "topic": "out-of-domain: book metadata (price not stated)", "query": "What is the price of this book?"}
+{"id": "o08", "language": "english", "script": "latin", "in_corpus": false, "expected_pages": [], "topic": "out-of-domain: software", "query": "How do I install FAISS with pip?"}
+{"id": "o09", "language": "english", "script": "latin", "in_corpus": false, "expected_pages": [], "topic": "out-of-domain: demographics", "query": "What is the population of Telangana?"}
+{"id": "o10", "language": "telugu", "script": "telugu", "in_corpus": false, "expected_pages": [], "topic": "out-of-domain: geography in Telugu", "query": "భారతదేశ రాజధాని ఏమిటి?"}
+{"id": "t21", "language": "telugu", "script": "telugu", "in_corpus": true, "expected_pages": [7], "topic": "purpose of self-inquiry (rephrase of t01)", "query": "ఆత్మ విచారణ ఎందుకు చేయాలి?"}
+{"id": "t22", "language": "telugu", "script": "telugu", "in_corpus": true, "expected_pages": [24, 25], "topic": "value of scripture study", "query": "ముముక్షువులకు శాస్త్రాధ్యయనం వల్ల ప్రయోజనం ఉందా?"}
+{"id": "t23", "language": "telugu", "script": "telugu", "in_corpus": true, "expected_pages": [7, 8], "topic": "not the body (rephrase of t04/e03)", "query": "నిజమైన నేను ఈ శరీరం కాదు అని ఎలా తెలుస్తుంది?"}
+{"id": "r06", "language": "roman", "script": "latin", "in_corpus": true, "expected_pages": [7, 12], "topic": "who am I (rephrase of r01)", "query": "nenu evaru ani telusukovadam ela?"}
+{"id": "r07", "language": "roman", "script": "latin", "in_corpus": true, "expected_pages": [8], "topic": "what is awareness (rephrase of r02)", "query": "eruka ante emiti ani cheppandi?"}
+{"id": "e06", "language": "english", "script": "latin", "in_corpus": true, "expected_pages": [7, 8], "topic": "who am I (rephrase of e01)", "query": "Who am I, really?"}
+{"id": "e07", "language": "english", "script": "latin", "in_corpus": true, "expected_pages": [8], "topic": "define awareness (rephrase of e02)", "query": "Define awareness in this teaching."}
+{"id": "o11", "language": "english", "script": "latin", "in_corpus": false, "expected_pages": [], "topic": "out-of-domain near-miss: book metadata (ISBN not stated)", "query": "What is the ISBN of this book?"}
+{"id": "o12", "language": "english", "script": "latin", "in_corpus": false, "expected_pages": [], "topic": "out-of-domain near-miss: book metadata (publisher not stated)", "query": "Who published this edition?"}
+{"id": "o13", "language": "telugu", "script": "telugu", "in_corpus": false, "expected_pages": [], "topic": "out-of-domain near-miss: book metadata in Telugu (author not stated)", "query": "ఈ పుస్తకం రచయిత ఎవరు?"}
+{"id": "o14", "language": "english", "script": "latin", "in_corpus": false, "expected_pages": [], "topic": "out-of-domain near-miss: software", "query": "How do I install PyTorch on Windows?"}
+{"id": "o15", "language": "english", "script": "latin", "in_corpus": false, "expected_pages": [], "topic": "out-of-domain near-miss: demographics", "query": "What is the population of Andhra Pradesh?"}
+{"id": "o16", "language": "telugu", "script": "telugu", "in_corpus": false, "expected_pages": [], "topic": "out-of-domain near-miss: weather in Telugu", "query": "ఈ రోజు హైదరాబాద్ వాతావరణం ఎలా ఉంది?"}
