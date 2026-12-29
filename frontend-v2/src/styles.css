@@ -51,16 +51,47 @@ h1, h2, p { margin: 0; }
   padding: 22px 20px 18px;
 }
 .brand-mark, .mini-mark {
+  position: relative;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  background: var(--accent);
-  color: white;
+  background: transparent;
   border-radius: 11px;
   flex-shrink: 0;
-  font-family: "Noto Sans Telugu Variable", sans-serif;
+  overflow: hidden;
 }
-.brand-mark { width: 42px; height: 42px; font-size: 21px; }
+.brand-mark { width: 42px; height: 42px; }
+.brand-logo {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+}
+.brand-logo-motion {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  border-radius: inherit;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity .28s ease;
+}
+.brand-logo-motion img {
+  position: absolute;
+  top: 0;
+  left: 50%;
+  height: 100%;
+  width: auto;
+  max-width: none;
+  transform: translateX(-50%);
+}
+.brand:hover .brand-logo-motion,
+.brand-mark:hover .brand-logo-motion,
+.mini-mark:hover .brand-logo-motion,
+.brand-mark.is-live .brand-logo-motion,
+.mini-mark.is-live .brand-logo-motion {
+  opacity: 1;
+}
 .brand-name { font-family: Georgia, "Noto Sans Telugu Variable", serif; font-size: 23px; font-weight: 600; line-height: 1.3; }
 .brand-sub { color: var(--muted); font-size: 12px; }
 .sidebar-scroll { flex: 1; overflow-y: auto; padding: 4px 16px 16px; min-height: 180px; }
@@ -248,7 +279,7 @@ input[type="checkbox"] { accent-color: var(--accent); width: 16px; height: 16px;
 .message.user { display: flex; justify-content: flex-end; }
 .user-bubble { max-width: 85%; background: #eee7dc; padding: 11px 17px; border-radius: 18px 18px 4px 18px; white-space: pre-wrap; font-size: 15px; }
 .assistant-label { display: flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 600; margin-bottom: 8px; }
-.mini-mark { width: 27px; height: 27px; border-radius: 8px; font-size: 13px; }
+.mini-mark { width: 27px; height: 27px; border-radius: 8px; }
 .assistant-card { background: var(--card); border: 1px solid var(--border); border-radius: 4px 16px 16px 16px; padding: 18px 20px; }
 .answer-text { white-space: pre-wrap; font-size: 15px; line-height: 1.75; }
 .inline-citation {
@@ -323,4 +354,5 @@ mark { background: #f8e5b8; color: var(--ink); border-radius: 3px; padding: 2px 
 
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { transition: none !important; scroll-behavior: auto !important; }
+  .brand-logo-motion { display: none !important; }
 }

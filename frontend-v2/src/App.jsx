@@ -28,6 +28,21 @@ const SCRIPT_LABELS = {
   unknown: "Unknown script",
 };
 
+const LOGO_SRC = "/logo.png";
+const LOGO_MOTION_SRC = "/animatedLogo.gif";
+
+function BrandMark({ size = "brand", live = false }) {
+  const className = size === "mini" ? "mini-mark" : "brand-mark";
+  return (
+    <span className={`${className}${live ? " is-live" : ""}`} aria-hidden="true">
+      <img className="brand-logo" src={LOGO_SRC} alt="" draggable="false" />
+      <span className="brand-logo-motion">
+        <img src={LOGO_MOTION_SRC} alt="" draggable="false" />
+      </span>
+    </span>
+  );
+}
+
 function Icon({ name, size = 18 }) {
   const paths = {
     book: <><path d="M4 5.5A2.5 2.5 0 0 1 6.5 3H20v16H6.5A2.5 2.5 0 0 0 4 21.5z" /><path d="M4 18.5A2.5 2.5 0 0 1 6.5 16H20" /></>,
@@ -447,7 +462,7 @@ export default function App() {
       {sidebarOpen && <button className="scrim" aria-label="Close workspace panel" onClick={() => setSidebarOpen(false)} />}
       <aside className={`sidebar ${sidebarOpen ? "open" : ""}`} aria-label="Workspace and documents">
         <div className="brand">
-          <span className="brand-mark">వా</span>
+          <BrandMark live={busy === "asking" || voiceActive} />
           <div>
             <div className="brand-name">VāṇiVerse</div>
             <div className="brand-sub">Your private reading room</div>
@@ -693,7 +708,7 @@ export default function App() {
                     </div>
                   ) : (
                     <>
-                      <div className="assistant-label"><span className="mini-mark">వా</span> VāṇiVerse</div>
+                      <div className="assistant-label"><BrandMark size="mini" /> VāṇiVerse</div>
                       <div className="assistant-card">
                         <AnswerText message={message} onCite={openSource} />
                         {message.sources.length > 0 && (
@@ -723,7 +738,7 @@ export default function App() {
               ))}
               {busy === "asking" && (
                 <div className="thinking" role="status">
-                  <span className="mini-mark">వా</span>
+                  <BrandMark size="mini" live />
                   Reading your documents<span className="dots">…</span>
                 </div>
               )}

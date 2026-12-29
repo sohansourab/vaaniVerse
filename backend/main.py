@@ -634,6 +634,16 @@ def create_app(root: Path | str | None = None) -> FastAPI:
         def frontend():
             return FileResponse(dist / "index.html")
 
+        @app.get("/{asset_path:path}", include_in_schema=False)
+        def frontend_asset(asset_path: str):
+            if asset_path == "api" or asset_path.startswith("api/"):
+                return JSONResponse({"detail": "Not Found"}, status_code=404)
+            candidate = (dist / asset_path).resolve()
+            dist_root = dist.resolve()
+            if candidate.is_file() and dist_root in candidate.parents:
+                return FileResponse(candidate)
+            return JSONResponse({"detail": "Not Found"}, status_code=404)
+
     return app
 
 
