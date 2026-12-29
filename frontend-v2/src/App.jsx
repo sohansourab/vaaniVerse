@@ -3,6 +3,8 @@ import { delay, request, setServerKey, uploadFiles } from "./api.js";
 import SourceDrawer from "./SourceDrawer.jsx";
 import ModelPull from "./ModelPull.jsx";
 import VoiceInput from "./VoiceInput.jsx";
+import logoSrc from "../public/logo.png";
+import logoMotionSrc from "../public/animatedLogo.gif";
 
 const STARTERS = [
   { label: "తెలుగు", text: "ఈ పత్రంలోని ముఖ్యమైన విషయాలు ఏమిటి?", lang: "te" },
@@ -28,8 +30,8 @@ const SCRIPT_LABELS = {
   unknown: "Unknown script",
 };
 
-const LOGO_SRC = "/logo.png";
-const LOGO_MOTION_SRC = "/animatedLogo.gif";
+const LOGO_SRC = logoSrc;
+const LOGO_MOTION_SRC = logoMotionSrc;
 
 function BrandMark({ size = "brand", live = false }) {
   const className = size === "mini" ? "mini-mark" : "brand-mark";

@@ -1,5 +1,7 @@
 .venv/
 .env
+.env.*
+!.env.example
 __pycache__/
 *.pyc
 .pytest_cache/
@@ -7,6 +9,7 @@ indexes/
 data/
 *.faiss
 *.pkl
+*.pdf
 9.nenu-evarini.pdf
 
 # Evaluation outputs: they contain model answers grounded in the book text,
@@ -16,6 +19,7 @@ data/
 eval/*.json
 eval/*.jsonl
 eval/*.log
+eval/gold_qa.previous.jsonl
 !eval/gold_qa.jsonl
 
 # Partially-downloaded files (browser .crdownload / temp) — datasets and models
@@ -28,11 +32,11 @@ summary.md
 
 
 # V2 local workspaces and frontend builds
-/workspaces/
+workspaces/
 /workspaces-backup/
 **/node_modules/
 **/dist/
 
 # Private deployment settings and frontend cache
-/.env.deploy
+.env.deploy
 **/.vite/
