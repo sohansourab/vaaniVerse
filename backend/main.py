@@ -36,7 +36,7 @@ from core.config import (
 from core.exceptions import LLMInferenceError, VaaniverseBaseError
 from ingestion.normalizer import detect_script, normalize
 from reasoning.generator import Generator, GroqProvider, OllamaProvider, redact_api_key
-from reasoning.prompter import build_no_result_prompt, build_prompt
+from reasoning.prompter import build_prompt
 from reasoning.verify import verify_answer
 
 logger = logging.getLogger(__name__)
@@ -553,7 +553,6 @@ def create_app(root: Path | str | None = None) -> FastAPI:
         history = [turn.model_dump() for turn in body.history]
 
         if not chunks:
-            package = build_no_result_prompt(normalized, script, history=history)
             if script == "telugu":
                 answer = "ఈ సమాచారం అందుబాటులో లేదు."
             elif script == "mixed":

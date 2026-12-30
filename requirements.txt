@@ -7,7 +7,6 @@ streamlit
 pymupdf
 Pillow
 spacy
-indic-nlp-library
 FlagEmbedding
 torch
 sentence-transformers

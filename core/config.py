@@ -34,7 +34,6 @@ LLM_PROVIDER: str = (
     or os.getenv("LLM_BACKEND")
     or "ollama"
 ).lower()
-LLM_BACKEND: str = LLM_PROVIDER                                       # legacy alias
 
 # ── Groq (opt-in; key comes from the environment only) ─────────────────────────
 GROQ_API_KEY: str = os.getenv("GROQ_API_KEY", "")
@@ -154,8 +153,6 @@ MAX_HISTORY_CHARS: int = int(os.getenv("MAX_HISTORY_CHARS", "2000"))
 # offline and deterministic; it is a smoke alarm, not a judge.
 CITATION_VERIFY_ENABLED: bool = os.getenv("CITATION_VERIFY_ENABLED", "true").lower() == "true"
 CITATION_SUPPORT_MIN: float = float(os.getenv("CITATION_SUPPORT_MIN", "0.12"))
-# Citations that point at a source number never supplied are always errors.
-CITATION_MAX_INVALID: int = int(os.getenv("CITATION_MAX_INVALID", "0"))
 
 # ── API security & limits ──────────────────────────────────────────────────────
 # /ingest and DELETE /index/reset are destructive and were open to anyone who

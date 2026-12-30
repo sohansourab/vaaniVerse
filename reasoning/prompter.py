@@ -1,5 +1,5 @@
 from dataclasses import dataclass, field
-from core.config import MAX_HISTORY_CHARS, MAX_HISTORY_TURNS, TOP_K
+from core.config import MAX_HISTORY_CHARS, MAX_HISTORY_TURNS
 from core.exceptions import NoContextRetrievedError, PromptConstructionError
 from ingestion.normalizer import is_english_query
 from retrieval.vector_store import RetrievedChunk

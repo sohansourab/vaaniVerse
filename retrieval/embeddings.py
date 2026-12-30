@@ -284,36 +284,4 @@ def embed_query(
     return dense
 
 
-# ── Similarity utilities ───────────────────────────────────────────────────────
-
-def cosine_similarity(vec_a: np.ndarray, vec_b: np.ndarray) -> float:
-    """
-    Computes cosine similarity between two L2-normalized vectors.
-    BGE-M3 dense outputs are already L2-normalized — dot product == cosine sim.
-    """
-    norm_a = np.linalg.norm(vec_a)
-    norm_b = np.linalg.norm(vec_b)
-    if norm_a == 0.0 or norm_b == 0.0:
-        return 0.0
-    return float(np.dot(vec_a, vec_b) / (norm_a * norm_b))
-
-
-def batch_cosine_similarity(query_vec: np.ndarray, corpus_matrix: np.ndarray) -> np.ndarray:
-    """
-    Vectorized cosine similarity of one query against N corpus vectors.
-
-    Args:
-        query_vec:      shape (D,)
-        corpus_matrix:  shape (N, D)
-
-    Returns:
-        np.ndarray of shape (N,) — similarity scores in [0, 1]
-    """
-    query_norm  = query_vec / (np.linalg.norm(query_vec) + 1e-10)
-    corpus_norm = corpus_matrix / (
-        np.linalg.norm(corpus_matrix, axis=1, keepdims=True) + 1e-10
-    )
-    return corpus_norm @ query_norm   # shape: (N,)
-
-
 EMBEDDING_DIM: int = 1024   # BGE-M3 dense vector dimensionality — consumed by vector_store.py

@@ -3,7 +3,6 @@ import hashlib
 import json
 import logging
 import os
-import re
 import time
 
 import httpx
@@ -13,7 +12,6 @@ from typing import Any
 
 from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from core.config import (
@@ -31,15 +29,12 @@ from core.config import (
     OLLAMA_BASE_URL,
     OLLAMA_MODEL,
     RERANK_ENABLED,
-    RERANK_THRESHOLD,
-    SCORE_THRESHOLD,
     TOP_K,
     threshold_for_script,
 )
 from core.exceptions import (
     DocumentParseError,
     IndexNotFoundError,
-    InvalidRequestError,
     LLMInferenceError,
     NoContextRetrievedError,
     OCREngineError,
@@ -63,7 +58,6 @@ from ingestion.parser import PIPELINE_VERSION, parse_document
 from reasoning.generator import (
     SUPPORTED_PROVIDERS,
     Generator,
-    list_groq_models,
     ollama_reachable,
 )
 from reasoning.prompter import build_no_result_prompt, build_prompt
@@ -297,13 +291,6 @@ app.middleware("http")(global_auth_middleware)
 # Schemas
 # ══════════════════════════════════════════════════════════════════════════════
 
-# `score_threshold` applies to whichever score ranks the results, so its default
-# has to move with that scale: cosine similarity when reranking is off, the
-# reranker's sigmoid score when it is on. Both are 0..1, but the same number
-# means different things on each scale.
-_DEFAULT_SCORE_THRESHOLD = RERANK_THRESHOLD if RERANK_ENABLED else SCORE_THRESHOLD
-
-
 class HistoryTurn(BaseModel):
     role:    str = Field(..., description="'user' or 'assistant'.")
     content: str = Field(..., max_length=8000)
@@ -523,11 +510,6 @@ def _ollama_probe_cached() -> tuple[bool, bool]:
     reachable, model_available = _probe_ollama()
     _ollama_probe_cache = (now, reachable, model_available)
     return reachable, model_available
-
-
-def _ollama_reachable_cached() -> bool:
-    """Whether an Ollama server answers, re-probed at most once per TTL."""
-    return _ollama_probe_cached()[0]
 
 
 def _normalize_query(query: str) -> tuple[str, str]:
