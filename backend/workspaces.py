@@ -13,6 +13,7 @@ import shutil
 import tempfile
 import threading
 import uuid
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -21,6 +22,7 @@ import faiss
 import numpy as np
 import pymupdf
 
+from core import config
 from core.config import (
     HYBRID_CANDIDATES,
     MAX_PDF_PAGES,
@@ -31,7 +33,13 @@ from core.config import (
 from core.exceptions import DocumentParseError, OCREngineError, UnsupportedFileTypeError
 from ingestion.chunker import chunk_document, chunk_page
 from ingestion.normalizer import is_tenglish_query, normalize
-from ingestion.parser import PIPELINE_VERSION, ParsedPage, _looks_like_corrupted_text, parse_document
+from ingestion.parser import (
+    PIPELINE_VERSION,
+    ParsedDocument,
+    ParsedPage,
+    _looks_like_corrupted_text,
+    parse_document,
+)
 from retrieval.embeddings import EMBEDDING_DIM, embed_chunks, embed_query
 from retrieval.hybrid import BM25Index
 from retrieval.query_expansion import (
@@ -48,6 +56,49 @@ ID_RE = re.compile(r"^[0-9a-f]{32}$")
 
 # PyMuPDF is not thread-safe; serialize parsing and model inference across workspaces.
 _MODEL_LOCK = threading.RLock()
+
+# Bound in-memory reuse of raw PDF parses. Edited workspace pages are never stored.
+PARSE_CACHE_LIMIT = 32
+
+
+def parse_cache_key(file_hash: str, *, extract_images: bool = False) -> tuple:
+    """Identity of a raw parse: file bytes plus every setting that can change OCR/text."""
+    return (
+        file_hash,
+        PIPELINE_VERSION,
+        bool(extract_images),
+        bool(config.OCR_ENABLED),
+        str(config.OCR_ENGINE),
+        str(config.OCR_LANG),
+        int(config.OCR_DPI),
+        bool(config.OCR_PREPROCESS),
+        int(config.OCR_PSM),
+        int(config.OCR_MIN_CHARS),
+    )
+
+
+def clone_parsed_document(parsed: ParsedDocument, path: Path, filename: str) -> ParsedDocument:
+    """Copy a raw parse and retarget source metadata to this upload."""
+    cloned = ParsedDocument(
+        source_path=str(path),
+        total_pages=parsed.total_pages,
+        pages=[],
+        doc_metadata=dict(parsed.doc_metadata),
+    )
+    cloned.doc_metadata["source"] = filename
+    for page in parsed.pages:
+        metadata = dict(page.metadata)
+        metadata["source"] = filename
+        cloned.pages.append(
+            ParsedPage(
+                page_number=page.page_number,
+                raw_text=page.raw_text,
+                normalized_text=page.normalized_text,
+                images=list(page.images),
+                metadata=metadata,
+            )
+        )
+    return cloned
 
 
 class WorkspaceError(Exception):
@@ -338,6 +389,8 @@ class WorkspaceManager:
         self._locks: dict[str, threading.RLock] = {}
         self._cache: dict[str, WorkspaceState] = {}
         self._pending: dict[str, set[str]] = {}
+        self._parse_cache: OrderedDict[tuple, ParsedDocument] = OrderedDict()
+        self._parse_cache_lock = threading.Lock()
         self.jobs: dict[str, dict] = {}
 
     def path(self, wid: str) -> Path:
@@ -580,6 +633,31 @@ class WorkspaceManager:
                 return dict(document)
         return None
 
+    def _cached_parse(self, key: tuple) -> ParsedDocument | None:
+        with self._parse_cache_lock:
+            parsed = self._parse_cache.get(key)
+            if parsed is None:
+                return None
+            self._parse_cache.move_to_end(key)
+            return parsed
+
+    def _store_parse(self, key: tuple, parsed: ParsedDocument) -> None:
+        with self._parse_cache_lock:
+            self._parse_cache[key] = parsed
+            self._parse_cache.move_to_end(key)
+            while len(self._parse_cache) > PARSE_CACHE_LIMIT:
+                self._parse_cache.popitem(last=False)
+
+    def _parse_upload(self, path: Path, filename: str, file_hash: str) -> ParsedDocument:
+        """Return a raw parse of these bytes, reusing a still-valid cached parse."""
+        key = parse_cache_key(file_hash, extract_images=False)
+        cached = self._cached_parse(key)
+        if cached is not None:
+            return clone_parsed_document(cached, path, filename)
+        parsed = parse_document(path, extract_images=False)
+        self._store_parse(key, clone_parsed_document(parsed, path, filename))
+        return parsed
+
     def _index_upload(self, wid: str, upload: dict, report) -> tuple[dict, bool]:
         doc_id = upload["id"]
         filename = upload["filename"]
@@ -616,7 +694,7 @@ class WorkspaceManager:
                 except Exception:
                     raise WorkspaceError(422, "PDF is corrupted or unreadable.") from None
 
-                parsed = parse_document(path, extract_images=False)
+                parsed = self._parse_upload(path, filename, file_hash)
                 report("chunking", 0.35)
                 chunks = chunk_document(parsed)
             except (DocumentParseError, UnsupportedFileTypeError, OCREngineError) as exc:
