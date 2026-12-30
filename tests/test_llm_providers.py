@@ -113,6 +113,7 @@ def test_ollama_provider_connection_error_raises(monkeypatch):
         raise RuntimeError("connection refused")
 
     monkeypatch.setattr("reasoning.generator.httpx.post", boom)
+    monkeypatch.setattr("reasoning.generator._sleep", lambda seconds: None)
     with pytest.raises(LLMInferenceError):
         OllamaProvider(base_url="http://localhost:11434", model="m").generate("x")
 

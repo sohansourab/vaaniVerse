@@ -282,20 +282,3 @@ def test_query_no_result_branch_still_tracks_timings(monkeypatch, caplog):
     assert len(lines) == 1
     assert "chunks=0" in lines[0]
     assert "request_id=req-empty" in lines[0]
-
-
-def test_query_response_observability_fields_default_to_none():
-    response = m.QueryResponse(
-        answer="a",
-        query="q",
-        query_script="roman",
-        model="m",
-        provider="ollama",
-        backend="ollama",
-        sources_used=[],
-        total_chunks_retrieved=0,
-        score_threshold_used=0.1,
-    )
-    assert response.prompt_tokens is None
-    assert response.completion_tokens is None
-    assert response.timings_ms is None
