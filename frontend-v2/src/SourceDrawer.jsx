@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
-import { request } from "./api.js";
+import { fetchPagePngUrl, request } from "./api.js";
 import "./source-drawer.css";
 
 const WARNING_LABELS = {
@@ -96,21 +96,40 @@ export default function SourceDrawer({
 
   useEffect(() => {
     let cancelled = false;
+    let objectUrl = "";
     setView(null);
     setViewError("");
     if (!wid || !docId) return undefined;
     const params = new URLSearchParams();
     if (tab === "review") params.set("format", "text");
-    else if (chunkId) params.set("chunk_id", chunkId);
+    else {
+      params.set("format", "meta");
+      if (chunkId) params.set("chunk_id", chunkId);
+    }
     const query = params.toString();
-    request(`${basePath(wid, docId)}/${pageNum}${query ? `?${query}` : ""}`)
-      .then((data) => { if (!cancelled) setView({ key: viewKey, data }); })
+    const pagePath = `${basePath(wid, docId)}/${pageNum}`;
+    const metaPromise = request(`${pagePath}?${query}`);
+    const imagePromise = tab === "source"
+      ? fetchPagePngUrl(wid, docId, pageNum).then((url) => {
+        objectUrl = url;
+        if (cancelled) URL.revokeObjectURL(url);
+        return url;
+      })
+      : Promise.resolve("");
+    Promise.all([metaPromise, imagePromise])
+      .then(([data, imageUrl]) => {
+        if (cancelled) return;
+        setView({ key: viewKey, data, imageUrl });
+      })
       .catch((err) => {
         if (cancelled) return;
         setViewError(err.message);
         if (err.status === 401) errorRef.current?.(err);
       });
-    return () => { cancelled = true; };
+    return () => {
+      cancelled = true;
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
   }, [wid, docId, pageNum, tab, chunkId, viewKey, retry]);
 
   useEffect(() => {
@@ -121,6 +140,7 @@ export default function SourceDrawer({
   }, [listing, docId, tab]);
 
   const current = view?.key === viewKey ? view.data : null;
+  const pageImage = view?.key === viewKey ? view.imageUrl : "";
   const pages = listing?.doc_id === docId ? listing.pages : [];
   const total = listing?.doc_id === docId ? listing.total_pages : (document?.total_pages || 0);
   const flagged = pages.filter((p) => p.needs_review);
@@ -323,7 +343,7 @@ export default function SourceDrawer({
                   </div>
                   <div className={`pdf-frame ${zoom ? "zoomed" : ""}`}>
                     <div className="pdf-page">
-                      <img src={current.image} width={current.image_width} height={current.image_height}
+                      <img src={pageImage} width={current.image_width} height={current.image_height}
                         alt={`${current.filename}, page ${current.page_number}`} />
                       {(current.highlights || []).map((rect, i) => (
                         <span key={i} className="pdf-highlight" aria-hidden="true"

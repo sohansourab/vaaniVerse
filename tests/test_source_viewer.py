@@ -9,6 +9,7 @@ import pymupdf
 import pytest
 
 import backend.workspaces as ws
+from core import security
 from ingestion.parser import parse_document
 from tests.test_workspaces import ALPHA, BETA, GAMMA, ask, env, pdf, upload, vector, workspace  # noqa: F401
 
@@ -46,10 +47,20 @@ def test_render_page_and_list_pages(env):
     assert raw.status_code == 200
     assert raw.headers["content-type"] == "image/png"
     assert raw.content.startswith(PNG)
+    assert raw.content == image
+
+    meta = client.get(f"{url}/2", params={"format": "meta"}).json()
+    assert meta["text"] == BETA
+    assert meta["edit_text"] == body["edit_text"]
+    assert "image" not in meta
+    assert meta["highlights"] == body["highlights"]
+    assert (meta["image_width"], meta["image_height"]) == (body["image_width"], body["image_height"])
+    assert len(json.dumps(meta)) < len(json.dumps(body))
 
     text_only = client.get(f"{url}/2", params={"format": "text"}).json()
     assert text_only["text"] == BETA
     assert "image" not in text_only
+    assert "highlights" not in text_only
 
     listed = client.get(url)
     assert listed.status_code == 200
@@ -84,6 +95,10 @@ def test_cited_passage_highlights(env):
         assert 0 <= rect["x"] < 1 and 0 <= rect["y"] < 1
         assert 0 < rect["width"] <= 1 and 0 < rect["height"] <= 1
 
+    meta = client.get(url, params={"format": "meta", "chunk_id": chunk["chunk_id"]}).json()
+    assert "image" not in meta
+    assert meta["highlights"] == body["highlights"]
+
     with pymupdf.open(stream=content, filetype="pdf") as original:
         page = original[0]
         highlights = ws.passage_highlights(page, ALPHA[:40])
@@ -103,6 +118,7 @@ def test_out_of_range_pages_return_404(env, page):
     url = f"{pages_url(wid, doc['id'])}/{page}"
     assert client.get(url).status_code == 404
     assert client.get(url, params={"format": "png"}).status_code == 404
+    assert client.get(url, params={"format": "meta"}).status_code == 404
     assert client.patch(url, json={"text": CORRECTED}).status_code == 404
 
 
@@ -118,6 +134,7 @@ def test_page_endpoints_enforce_workspace_isolation(env):
         assert client.get(f"{url}/1").status_code == 404
         assert client.get(f"{url}/1", params={"format": "png"}).status_code == 404
         assert client.get(f"{url}/1", params={"format": "text"}).status_code == 404
+        assert client.get(f"{url}/1", params={"format": "meta"}).status_code == 404
         assert client.patch(f"{url}/1", json={"text": CORRECTED}).status_code == 404
 
     state = manager._ensure_pages(b, manager._load(b))
@@ -253,3 +270,26 @@ def test_patch_failure_and_validation_preserve_index(env, monkeypatch):
     assert bilingual.status_code == 200
     assert bilingual.json()["text"] == mixed
     assert manager._load(wid).index.catalog()[0]["text"] == mixed
+
+
+def test_png_route_requires_api_key_and_returns_raw_bytes(env, monkeypatch):
+    client = env["client"]
+    wid = workspace(client)
+    doc = upload(client, wid, ("book.pdf", pdf(ALPHA))).json()["documents"][0]
+    url = f"{pages_url(wid, doc['id'])}/1"
+
+    monkeypatch.setattr(security, "VANIVERSE_API_KEY", "server-test-key")
+    assert client.get(url, params={"format": "png"}).status_code == 401
+    assert client.get(url, params={"format": "meta"}).status_code == 401
+
+    keyed = {"X-API-Key": "server-test-key"}
+    raw = client.get(url, params={"format": "png"}, headers=keyed)
+    assert raw.status_code == 200
+    assert raw.headers["content-type"] == "image/png"
+    assert raw.content.startswith(PNG)
+    pymupdf.Pixmap(raw.content)
+
+    meta = client.get(url, params={"format": "meta"}, headers=keyed)
+    assert meta.status_code == 200
+    assert "image" not in meta.json()
+    assert "highlights" in meta.json()
