@@ -105,8 +105,28 @@ def test_response_includes_provider_used_groq(monkeypatch):
     assert resp.json()["provider"] == "groq"
 
 
+class _FakeTagsResponse:
+    def __init__(self, payload: object, status_code: int = 200):
+        self._payload = payload
+        self.status_code = status_code
+
+    def json(self):
+        return self._payload
+
+
+def _mock_ollama_health_probe(monkeypatch) -> None:
+    """Keep /health offline: same tags-probe stub as test_ollama_health.py."""
+    monkeypatch.setattr(m, "_ollama_probe_cache", None, raising=False)
+
+    def fake_get(url, timeout=None):
+        return _FakeTagsResponse({"models": []})
+
+    monkeypatch.setattr(m.httpx, "get", fake_get)
+
+
 def test_health_reports_llm_default_and_groq_configured(monkeypatch):
     client = _client(monkeypatch, default="ollama", groq_configured=False)
+    _mock_ollama_health_probe(monkeypatch)
     body = client.get("/health").json()
     assert body["llm_default"] == "ollama"
     assert body["groq_configured"] is False
@@ -114,6 +134,7 @@ def test_health_reports_llm_default_and_groq_configured(monkeypatch):
 
 def test_health_groq_configured_true(monkeypatch):
     client = _client(monkeypatch, default="ollama", groq_configured=True)
+    _mock_ollama_health_probe(monkeypatch)
     body = client.get("/health").json()
     assert body["groq_configured"] is True
 

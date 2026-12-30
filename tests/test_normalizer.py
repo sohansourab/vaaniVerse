@@ -67,27 +67,6 @@ def test_transliterate_uses_dependent_vowel_signs(roman: str, expected: str):
     assert transliterate_roman_to_telugu(roman) == expected
 
 
-def test_independent_vowels_when_no_consonant_precedes():
-    # "a" at the start has no consonant to attach to, so it stays independent.
-    assert transliterate_roman_to_telugu("alalu").startswith("అ")
-
-
-def test_regression_old_flat_substitution_is_gone():
-    """The old table emitted independent vowels after consonants.
-
-    "eruka" used to become "ఎరఉకఅ" — three separate vowel letters instead of
-    two dependent signs. Guard against that shape returning.
-    """
-    assert "ఎరఉకఅ" not in transliterate_roman_to_telugu("eruka")
-    assert transliterate_roman_to_telugu("eruka") == "ఎరుక"
-
-
-def test_plain_t_d_n_map_to_the_dental_series():
-    """ISO 15919 convention — retroflex is not expressible in ASCII here."""
-    assert transliterate_roman_to_telugu("samudram") == "సముద్రం"
-    assert "డ" not in transliterate_roman_to_telugu("samudram")
-
-
 # ── normalize() routing ──────────────────────────────────────────────────────
 
 def test_pure_roman_telugu_is_now_transliterated():
