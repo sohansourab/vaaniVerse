@@ -12,7 +12,13 @@ from PIL import Image
 from core.exceptions import OCREngineError
 from ingestion import ocr
 from ingestion import parser
-from ingestion.ocr import OCRResult, _easyocr_langs, _tesseract_langs
+from ingestion.ocr import (
+    OCRResult,
+    _easyocr_langs,
+    _tesseract_langs,
+    _tesseract_confidence,
+    _tesseract_text_from_data,
+)
 
 
 # ── helpers ────────────────────────────────────────────────────────────────────
@@ -113,6 +119,58 @@ def test_ocr_image_dispatches_to_the_selected_engine(monkeypatch):
 def test_ocr_image_rejects_a_missing_image():
     with pytest.raises(OCREngineError):
         ocr.ocr_image(None)
+
+
+def test_tesseract_data_reconstructs_lines_paragraphs_and_confidence():
+    data = {
+        "level": [1, 2, 3, 4, 5, 5, 4, 5, 3, 4, 5],
+        "block_num": [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+        "par_num": [0, 0, 1, 1, 1, 1, 1, 1, 2, 2, 2],
+        "line_num": [0, 0, 0, 1, 1, 1, 2, 2, 0, 1, 1],
+        "conf": [-1, -1, -1, -1, 90, 80, -1, 70, -1, -1, 60],
+        "text": ["", "", "", "", "Hello", "world", "", "again", "", "", "Next"],
+    }
+    assert _tesseract_text_from_data(data) == "Hello world\nagain\n\nNext"
+    assert _tesseract_confidence(data) == pytest.approx(0.75)
+
+
+def test_run_tesseract_uses_a_single_image_to_data_pass(monkeypatch):
+    calls = {"string": 0, "data": 0}
+
+    class FakePytesseract:
+        class Output:
+            DICT = "dict"
+
+        class pytesseract:
+            tesseract_cmd = ""
+
+        @staticmethod
+        def image_to_string(*_a, **_k):
+            calls["string"] += 1
+            return "should-not-run"
+
+        @staticmethod
+        def image_to_data(*_a, **_k):
+            calls["data"] += 1
+            return {
+                "level": [5, 5],
+                "block_num": [1, 1],
+                "par_num": [1, 1],
+                "line_num": [1, 1],
+                "conf": [88, 92],
+                "text": ["ఎరుక", "సత్యం"],
+            }
+
+    monkeypatch.setitem(__import__("sys").modules, "pytesseract", FakePytesseract)
+    monkeypatch.setattr(ocr, "find_tesseract_binary", lambda: None)
+    monkeypatch.setattr(ocr, "_ensure_tessdata_env", lambda: None)
+
+    result = ocr._run_tesseract(Image.new("RGB", (32, 32)), "te", 6)
+
+    assert calls == {"string": 0, "data": 1}
+    assert result.text == "ఎరుక సత్యం"
+    assert result.engine == "tesseract"
+    assert result.mean_confidence == pytest.approx(0.90)
 
 
 # ── parser fallback ──────────────────────────────────────────────────────────
