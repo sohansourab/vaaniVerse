@@ -7,6 +7,7 @@ from contextlib import contextmanager
 import httpx
 import pytest
 
+from ingestion.normalizer import normalize
 from retrieval import query_expansion as qe
 from retrieval.hybrid import fuse_query_rankings
 from tests.test_workspaces import ALPHA, BETA, GAMMA, ask, env, pdf, upload, workspace  # noqa: F401
@@ -183,3 +184,66 @@ def test_expanded_queries_with_existing_reranker(env, monkeypatch):
     results, _, _ = manager.retrieve(wid, ALPHA, [first["id"]], 5, 0.0, expand=True)
     assert seen and results
     assert all(c.metadata["doc_id"] == first["id"] for c in seen + results)
+
+
+def test_tenglish_content_tokens_keep_english_keywords():
+    raw = (
+        "Ee paper lo banglore tech & startup news ki sambandhinchina "
+        "mukhyamaina vishayalu emiti?"
+    )
+    tokens = qe.tenglish_content_tokens(raw)
+    assert tokens == ["paper", "banglore", "tech", "startup", "news",
+                      "sambandhinchina", "mukhyamaina"]
+    assert qe.latin_tenglish_query(raw) == raw
+    records = [{"text": "Disruption: AI, Startups & Tech in Bengaluru"}]
+    assert qe.latin_tenglish_supported(records, raw) is True
+    assert qe.latin_tenglish_supported(records, "Ee pustakam lo atma ante emiti?") is False
+
+
+def test_tenglish_latin_fallback_runs_when_transliteration_misses(env, monkeypatch):
+    client, manager = env["client"], env["manager"]
+    wid = workspace(client)
+    upload(client, wid, ("paper.pdf", pdf(
+        "Bengaluru startup and tech news includes AI funding and new product launches."
+    )))
+    raw = (
+        "Ee paper lo banglore tech & startup news ki sambandhinchina "
+        "mukhyamaina vishayalu emiti?"
+    )
+    normalized = normalize(raw, transliterate=True)
+    calls = []
+    original = manager._search
+
+    def spy(index, query, top_k, threshold, expanded):
+        calls.append(query)
+        if query == normalized:
+            return []
+        return original(index, query, top_k, threshold, expanded)
+
+    monkeypatch.setattr(manager, "_search", spy)
+    chunks, _, _ = manager.retrieve(
+        wid, normalized, None, 5, 0.0, original_query=raw, expand=False
+    )
+    assert calls[0] == normalized
+    assert raw in calls
+    assert chunks
+
+
+def test_tenglish_latin_fallback_skips_queries_with_no_corpus_overlap(env, monkeypatch):
+    client, manager = env["client"], env["manager"]
+    wid = workspace(client)
+    upload(client, wid, ("paper.pdf", pdf(ALPHA)))
+    raw = "Ee pustakam lo atma ante emiti?"
+    normalized = normalize(raw, transliterate=True)
+    calls = []
+
+    def spy(index, query, top_k, threshold, expanded):
+        calls.append(query)
+        return []
+
+    monkeypatch.setattr(manager, "_search", spy)
+    chunks, _, _ = manager.retrieve(
+        wid, normalized, None, 5, 0.45, original_query=raw, expand=False
+    )
+    assert calls == [normalized]
+    assert chunks == []

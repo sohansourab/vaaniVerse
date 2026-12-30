@@ -11,6 +11,7 @@ from core.exceptions import NormalizationError
 from ingestion.normalizer import (
     detect_script,
     is_english_query,
+    is_tenglish_query,
     normalize,
     repair_telugu_unicode,
     transliterate_roman_to_telugu,
@@ -32,6 +33,18 @@ def test_is_english_query_needs_two_stopwords():
     assert is_english_query("Who am I?") is True
     # Zero stopwords — treated as Romanized Telugu, not English.
     assert is_english_query("eruka ante emiti?") is False
+
+
+def test_tenglish_query_detects_latin_telugu_and_code_mix():
+    tenglish = (
+        "Ee paper lo banglore tech & startup news ki sambandhinchina "
+        "mukhyamaina vishayalu emiti?"
+    )
+    assert is_tenglish_query(tenglish) is True
+    assert is_tenglish_query("eruka ante emiti?") is True
+    assert is_tenglish_query("నేను evaru?") is True
+    assert is_tenglish_query("What are the main ideas in this document?") is False
+    assert is_tenglish_query("నేను ఎవరు?") is False
 
 
 # ── abugida transliteration ──────────────────────────────────────────────────

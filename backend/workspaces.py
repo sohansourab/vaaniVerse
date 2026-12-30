@@ -30,11 +30,16 @@ from core.config import (
 )
 from core.exceptions import DocumentParseError, OCREngineError, UnsupportedFileTypeError
 from ingestion.chunker import chunk_document, chunk_page
-from ingestion.normalizer import normalize
+from ingestion.normalizer import is_tenglish_query, normalize
 from ingestion.parser import PIPELINE_VERSION, ParsedPage, _looks_like_corrupted_text, parse_document
 from retrieval.embeddings import EMBEDDING_DIM, embed_chunks, embed_query
 from retrieval.hybrid import BM25Index
-from retrieval.query_expansion import env_float, expand_query
+from retrieval.query_expansion import (
+    env_float,
+    expand_query,
+    latin_tenglish_query,
+    latin_tenglish_supported,
+)
 from retrieval.vector_store import FAISSVectorStore, VectorStore
 
 logger = logging.getLogger(__name__)
@@ -965,17 +970,37 @@ class WorkspaceManager:
             expanded = expansion.queries
             if expansion_info is not None:
                 expansion_info.update(method=expansion.method, queries=list(expanded))
-        if expanded:
-            chunks = index.query(
-                query, top_k=top_k, score_threshold=threshold, expanded_queries=expanded
-            )
-        else:
-            chunks = index.query(query, top_k=top_k, score_threshold=threshold)
+        chunks = self._search(index, query, top_k, threshold, expanded)
+        # Rule-based Tenglish transliteration turns English keywords into
+        # approximate Telugu ("startup" → "స్తర్తుప్"). Against an English
+        # document that drops cosine scores below the gate and yields 0 hits,
+        # even when the original Latin query ranks the right passages.
+        raw = (original_query or query).strip()
+        if not chunks and raw and is_tenglish_query(raw):
+            latin = latin_tenglish_query(raw)
+            if (
+                latin
+                and latin.casefold() != query.casefold()
+                and latin_tenglish_supported(index.catalog(), raw)
+            ):
+                extra = [
+                    variant for variant in [query, *expanded]
+                    if variant.strip() and variant.strip().casefold() != latin.casefold()
+                ]
+                chunks = self._search(index, latin, top_k, threshold, extra)
         chunks = [
             c for c in chunks
             if c.metadata.get("workspace_id") == wid and c.metadata.get("doc_id") in allowed
         ]
         return chunks, selected, index.reranking_active
+
+    @staticmethod
+    def _search(index, query: str, top_k: int, threshold: float, expanded: list[str]):
+        if expanded:
+            return index.query(
+                query, top_k=top_k, score_threshold=threshold, expanded_queries=expanded
+            )
+        return index.query(query, top_k=top_k, score_threshold=threshold)
 
     def ensure_documents(self, wid: str, doc_ids: list[str]) -> None:
         with self.lock(wid):

@@ -420,6 +420,46 @@ def _expand_query(
     return Expansion(_dedupe(query, [translated, *fallback], limit=4), "llm")
 
 
+def latin_tenglish_query(raw: str) -> str:
+    """Keep a Tenglish query in Latin script so English keywords survive."""
+    return normalize(raw, transliterate=False)
+
+
+def tenglish_content_tokens(text: str) -> list[str]:
+    """Latin content words from a Tenglish query, minus function words."""
+    skip = set(_QUESTION_WORDS) | set(_TENGLISH) | {
+        "ee", "aa", "oka", "idi", "adi", "lo", "ki", "ku", "ni", "nu",
+        "emiti", "enti", "emi", "ante", "gurinchi",
+    }
+    tokens = []
+    seen = set()
+    for token in _TOKEN.findall(text.lower()):
+        if (
+            token in skip
+            or token in seen
+            or len(token) < 3
+            or not token.isascii()
+            or not token.isalpha()
+        ):
+            continue
+        seen.add(token)
+        tokens.append(token)
+    return tokens
+
+
+def latin_tenglish_supported(records: list[dict], raw: str) -> bool:
+    """True when Latin content words from the query appear in the corpus."""
+    from retrieval.hybrid import tokenize
+
+    wanted = set(tenglish_content_tokens(raw))
+    if not wanted:
+        return False
+    for record in records:
+        if wanted & set(tokenize(record.get("text", ""))):
+            return True
+    return False
+
+
 def clear_cache() -> None:
     with _cache_lock:
         _cache.clear()

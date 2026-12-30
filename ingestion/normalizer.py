@@ -160,6 +160,14 @@ def is_english_query(text: str) -> bool:
     return hits >= 2
 
 
+def is_tenglish_query(text: str) -> bool:
+    """True for Romanized or mixed-script Telugu, excluding genuine English."""
+    script = detect_script(text)
+    if script == "mixed":
+        return True
+    return script == "roman" and not is_english_query(text)
+
+
 def unicode_normalize(text: str) -> str:
     """NFC-normalize text, collapsing decomposed Telugu conjuncts."""
     try:
