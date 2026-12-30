@@ -6,7 +6,6 @@ python-multipart
 pymupdf
 Pillow
 spacy
-indic-nlp-library
 FlagEmbedding
 torch
 sentence-transformers

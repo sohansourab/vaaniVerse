@@ -11,8 +11,6 @@ from qdrant_client import QdrantClient
 from qdrant_client.http import models as qdrant_models
 
 from core.config import (
-    EMBEDDING_DEVICE,
-    EMBEDDING_MODEL_NAME,
     FAISS_INDEX_PATH,
     FAISS_META_PATH,
     HYBRID_ALPHA,

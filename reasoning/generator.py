@@ -797,11 +797,6 @@ class Generator:
         self._providers: dict[str, LLMProvider] = {}
         logger.info(f"Generator initialized. Default provider: '{self.default_provider}'")
 
-    @property
-    def backend(self) -> str:
-        """Legacy alias for the default provider name."""
-        return self.default_provider
-
     def get_provider(self, name: str | None = None) -> LLMProvider:
         """
         Returns a cached provider instance for `name` (defaults to the env default).

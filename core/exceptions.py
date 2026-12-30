@@ -49,8 +49,3 @@ class PromptConstructionError(VaaniverseBaseError):
 
 class NoContextRetrievedError(VaaniverseBaseError):
     """Raised when retrieval returns zero results above the score threshold."""
-
-
-# ── API ────────────────────────────────────────────────────────────────────────
-class InvalidRequestError(VaaniverseBaseError):
-    """Raised when an API request fails input validation."""

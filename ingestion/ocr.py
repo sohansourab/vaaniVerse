@@ -102,9 +102,6 @@ OCR_WORKERS: int = (
 
 def resolve_ocr_workers() -> int:
     """Return the bounded OCR worker count, defaulting to 2."""
-    config_override = getattr(config, "OCR_WORKERS", None)
-    if config_override is not None:
-        return _positive_int(config_override) or DEFAULT_OCR_WORKERS
     env_override = _positive_int(os.getenv("OCR_WORKERS"))
     if env_override is not None:
         return env_override

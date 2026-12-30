@@ -167,11 +167,6 @@ class RateLimiter:
 
 _limiter = RateLimiter()
 
-# The cheap interactive routes get the per-minute budget; ingestion gets an
-# hourly budget because a single call is minutes of CPU, not milliseconds.
-_MINUTE_ROUTES = ("/query", "/search")
-_INGEST_ROUTES = ("/ingest",)
-
 
 def _client_key(request: Request) -> str:
     """Rate-limit key: honour X-Forwarded-For only from a trusted proxy peer."""
