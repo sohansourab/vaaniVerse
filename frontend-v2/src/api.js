@@ -11,7 +11,9 @@ function headers(extra = {}) {
 function errorFrom(data, status) {
   let message = `Request failed (${status}).`;
   if (!data && status >= 500) {
-    message = "Cannot reach the local VāṇiVerse backend. Check that it is running.";
+    message = status === 502 || status === 504
+      ? "Answer generation failed or timed out. Try again."
+      : "Cannot reach the local VāṇiVerse backend. Check that it is running.";
   } else if (typeof data?.detail === "string") {
     message = data.detail;
   } else if (Array.isArray(data?.detail)) {
@@ -24,7 +26,10 @@ function errorFrom(data, status) {
   return error;
 }
 
-export async function request(path, { method = "GET", body } = {}) {
+export async function request(path, { method = "GET", body, timeoutMs } = {}) {
+  const budget = timeoutMs ?? (String(path).includes("/ask") ? 105000 : 20000);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), budget);
   let response;
   try {
     response = await fetch(`/api${path}`, {
@@ -32,9 +37,15 @@ export async function request(path, { method = "GET", body } = {}) {
       credentials: "include",
       headers: headers(body === undefined ? {} : { "Content-Type": "application/json" }),
       body: body === undefined ? undefined : JSON.stringify(body),
+      signal: controller.signal,
     });
-  } catch {
+  } catch (err) {
+    if (err && err.name === "AbortError") {
+      throw new Error("Answer generation failed or timed out. Try again.");
+    }
     throw new Error("Cannot reach the local VāṇiVerse backend. Check that it is running.");
+  } finally {
+    clearTimeout(timer);
   }
   const data = await response.json().catch(() => null);
   if (!response.ok) throw errorFrom(data, response.status);

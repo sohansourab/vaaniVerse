@@ -218,8 +218,7 @@ def generate_answer(package, request: AskRequest):
                 installed = status["models"]
                 if installed and model not in installed and f"{model}:latest" not in installed:
                     model = installed[0]
-            options = {"max_retries": 0} if key else {}
-            provider = OllamaProvider(model=model, **options)
+            provider = OllamaProvider(model=model, timeout=90.0, max_retries=0)
             try:
                 response = _RequestGenerator(provider).generate(package, provider="ollama")
             except LLMInferenceError:
@@ -232,7 +231,7 @@ def generate_answer(package, request: AskRequest):
                 502, "Answer generation failed. Check Ollama or your Groq key and try again."
             ) from None
         raise WorkspaceError(
-            502, "Local Ollama generation failed. Start Ollama and select an installed model."
+            502, "Local Ollama generation failed or timed out. Start Ollama and select an installed model."
         ) from None
     return response, key
 

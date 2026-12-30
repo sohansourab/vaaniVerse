@@ -21,6 +21,7 @@ eval/*.jsonl
 eval/*.log
 eval/gold_qa.previous.jsonl
 !eval/gold_qa.jsonl
+!eval/failure_cases.json
 
 # Partially-downloaded files (browser .crdownload / temp) — datasets and models
 # are large and must never be committed.

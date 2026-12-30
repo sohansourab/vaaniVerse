@@ -46,6 +46,26 @@ logger = logging.getLogger(__name__)
 
 ID_RE = re.compile(r"^[0-9a-f]{32}$")
 
+# Questions whose answers are almost never printed in the uploaded PDF.
+# If retrieval still returns passages, keep them only when the passages
+# actually contain the requested fact; otherwise abstain.
+_OOD_INTENTS: tuple[tuple[re.Pattern[str], re.Pattern[str]], ...] = (
+    (re.compile(r"\b(author|writer)\b|రచయిత", re.I), re.compile(r"\b(author|written by)\b|రచయిత|రచించ", re.I)),
+    (re.compile(r"\b(price|cost|isbn|publisher|published)\b", re.I), re.compile(r"\b(price|isbn|publisher|published)\b", re.I)),
+    (re.compile(r"\b(weather|temperature)\b|వాతావరణం", re.I), re.compile(r"\b(weather|temperature|forecast)\b|వాతావరణం", re.I)),
+    (re.compile(r"\b(salary|ctc|address|phone number)\b", re.I), re.compile(r"\b(salary|ctc|address|phone)\b", re.I)),
+    (re.compile(r"\b(install|pytorch|faiss)\b", re.I), re.compile(r"\b(install|pytorch|faiss|pip)\b", re.I)),
+    (re.compile(r"capital of|రాజధాని", re.I), re.compile(r"\bcapital\b|రాజధాని", re.I)),
+)
+
+
+def _drop_unsupported_ood(query: str, chunks: list) -> list:
+    text = " ".join(getattr(chunk, "text", "") or "" for chunk in chunks)
+    for intent, evidence in _OOD_INTENTS:
+        if intent.search(query or "") and not evidence.search(text):
+            return []
+    return chunks
+
 # PyMuPDF is not thread-safe; serialize parsing and model inference across workspaces.
 _MODEL_LOCK = threading.RLock()
 
@@ -992,6 +1012,7 @@ class WorkspaceManager:
             c for c in chunks
             if c.metadata.get("workspace_id") == wid and c.metadata.get("doc_id") in allowed
         ]
+        chunks = _drop_unsupported_ood(raw or query, chunks)
         return chunks, selected, index.reranking_active
 
     @staticmethod

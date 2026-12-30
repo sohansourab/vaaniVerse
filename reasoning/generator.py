@@ -424,7 +424,7 @@ class OllamaProvider(LLMProvider):
         system_prompt: str | None = None,
         history:       list[dict] | None = None,
         temperature:   float | None = None,
-        max_tokens:    int   = 1024,
+        max_tokens:    int   = 2048,
         timeout:       float | None = None,   # local inference can be slow on CPU/small GPUs
         **kwargs,
     ) -> ProviderOutput:
@@ -514,6 +514,15 @@ class OllamaProvider(LLMProvider):
                 raise LLMInferenceError(
                     "Ollama returned an empty response.",
                     details={"model": self._model, "raw_response": str(data)[:200]},
+                )
+            if str(data.get("done_reason") or "").lower() == "length":
+                raise LLMInferenceError(
+                    "Ollama truncated the answer at the output token limit.",
+                    details={
+                        "model": self._model,
+                        "done_reason": data.get("done_reason"),
+                        "eval_count": data.get("eval_count"),
+                    },
                 )
 
             prompt_tokens = _usage_int(data.get("prompt_eval_count"))
