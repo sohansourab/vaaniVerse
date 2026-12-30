@@ -275,6 +275,85 @@ def _preprocess(image: Image.Image) -> Image.Image:
 
 # ── engines ────────────────────────────────────────────────────────────────────
 
+def _tesseract_confidence(data: dict) -> float | None:
+    """Mean word confidence in ``[0, 1]``, ignoring Tesseract's ``-1`` rows."""
+    scores: list[float] = []
+    for raw in data.get("conf", []):
+        if str(raw) in ("-1", ""):
+            continue
+        try:
+            scores.append(float(raw))
+        except (TypeError, ValueError):
+            continue
+    if not scores:
+        return None
+    return sum(scores) / len(scores) / 100.0
+
+
+def _tesseract_text_from_data(data: dict) -> str:
+    """
+    Rebuild page text from a single ``image_to_data`` pass.
+
+    Word rows (Tesseract level 5) are joined with spaces; a new line starts
+    when ``(block, paragraph, line)`` changes, and a blank line is inserted
+    between paragraphs so the layout stays close to ``image_to_string``.
+    """
+    texts = data.get("text") or []
+    n = len(texts)
+    if n == 0:
+        return ""
+
+    levels = data.get("level")
+    blocks = data.get("block_num") or [0] * n
+    pars = data.get("par_num") or [0] * n
+    line_nums = data.get("line_num") or [0] * n
+
+    lines: list[str] = []
+    current_words: list[str] = []
+    current_line_key: tuple | None = None
+    current_par_key: tuple | None = None
+
+    for i in range(n):
+        if levels is not None:
+            try:
+                if int(levels[i]) != 5:
+                    continue
+            except (TypeError, ValueError, IndexError):
+                pass
+
+        word = texts[i]
+        if word is None:
+            continue
+        word = str(word).strip()
+        if not word:
+            continue
+
+        try:
+            line_key = (blocks[i], pars[i], line_nums[i])
+            par_key = (blocks[i], pars[i])
+        except IndexError:
+            line_key = (0, 0, i)
+            par_key = (0, 0)
+
+        if current_line_key is None:
+            current_line_key = line_key
+            current_par_key = par_key
+        elif line_key != current_line_key:
+            lines.append(" ".join(current_words))
+            if par_key != current_par_key:
+                lines.append("")
+            current_words = []
+            current_line_key = line_key
+            current_par_key = par_key
+
+        current_words.append(word)
+
+    if current_words:
+        lines.append(" ".join(current_words))
+
+    return "\n".join(lines)
+
+
 def _run_tesseract(image: Image.Image, lang_spec: str, psm: int) -> OCRResult:
     import pytesseract
 
@@ -286,18 +365,13 @@ def _run_tesseract(image: Image.Image, lang_spec: str, psm: int) -> OCRResult:
 
     lang = _tesseract_langs(lang_spec)
     config_str = f"--psm {psm}"
-    text = pytesseract.image_to_string(image, lang=lang, config=config_str)
-
-    confidence: float | None = None
-    try:
-        data = pytesseract.image_to_data(
-            image, lang=lang, config=config_str, output_type=pytesseract.Output.DICT
-        )
-        scores = [float(c) for c in data.get("conf", []) if str(c) not in ("-1", "")]
-        if scores:
-            confidence = sum(scores) / len(scores) / 100.0
-    except Exception:
-        confidence = None  # confidence is a nicety, never fatal
+    # One recognition pass: image_to_data already contains every word plus
+    # its confidence. A second image_to_string call used to double OCR time.
+    data = pytesseract.image_to_data(
+        image, lang=lang, config=config_str, output_type=pytesseract.Output.DICT
+    )
+    text = _tesseract_text_from_data(data)
+    confidence = _tesseract_confidence(data)
 
     return OCRResult(text=text, engine="tesseract", mean_confidence=confidence)
 
