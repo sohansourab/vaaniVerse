@@ -865,6 +865,7 @@ class WorkspaceManager:
         include_image: bool = True,
         chunk_id: str | None = None,
         raw_image: bool = False,
+        include_highlights: bool = False,
     ):
         with self.lock(wid):
             state = self._ensure_pages(wid, self._load(wid))
@@ -892,7 +893,8 @@ class WorkspaceManager:
                 )
                 if chunk is not None:
                     passage = chunk.get("text", "")
-            if not include_image:
+            # format=text skips rendering; format=meta still needs highlights.
+            if not include_image and not raw_image and not include_highlights:
                 return result
 
             directory = (self.path(wid) / "pdfs").resolve()
@@ -915,7 +917,7 @@ class WorkspaceManager:
                             colorspace=pymupdf.csRGB,
                             alpha=False,
                         )
-                        png = pixmap.tobytes("png")
+                        png = pixmap.tobytes("png") if include_image or raw_image else b""
                         highlights = passage_highlights(pdf_page, passage)
                 except WorkspaceError:
                     raise
@@ -925,11 +927,12 @@ class WorkspaceManager:
             if raw_image:
                 return png
             result.update({
-                "image": "data:image/png;base64," + base64.b64encode(png).decode("ascii"),
                 "image_width": pixmap.width,
                 "image_height": pixmap.height,
                 "highlights": highlights,
             })
+            if include_image:
+                result["image"] = "data:image/png;base64," + base64.b64encode(png).decode("ascii")
             return result
 
     def update_page(self, wid: str, doc_id: str, page_num: int, text: str) -> dict:

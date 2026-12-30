@@ -503,16 +503,17 @@ def create_app(root: Path | str | None = None) -> FastAPI:
         doc_id: str,
         page_num: int,
         request: Request,
-        format: Literal["json", "png", "text"] = Query(default="json"),
+        format: Literal["json", "png", "text", "meta"] = Query(default="json"),
         chunk_id: str | None = Query(default=None, max_length=200),
     ):
         result = current_manager(request).get_page(
             wid,
             doc_id,
             page_num,
-            include_image=format != "text",
+            include_image=format == "json",
             chunk_id=chunk_id,
             raw_image=format == "png",
+            include_highlights=format in {"json", "meta"},
         )
         if format == "png":
             return Response(content=result, media_type="image/png")

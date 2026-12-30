@@ -57,7 +57,7 @@ An individual ask request can set `"expand_query": false`. See `docs/EVALUATION.
 Click a citation to open the original PDF page in the right drawer. The document's review button in the sidebar opens **OCR Review** directly.
 
 - `GET /api/workspaces/{wid}/documents/{doc_id}/pages` lists pages and OCR quality indicators.
-- `GET /api/workspaces/{wid}/documents/{doc_id}/pages/{page_num}` returns a 1-indexed page as a base64 PNG with its text and quality indicators. Use `?format=png` for raw PNG bytes or `?format=text` for text and metadata only. Pass `?chunk_id=...` to locate a cited passage.
+- `GET /api/workspaces/{wid}/documents/{doc_id}/pages/{page_num}` returns a 1-indexed page as a base64 PNG with its text and quality indicators. Use `?format=meta` for the same JSON without the embedded image, `?format=png` for raw PNG bytes, or `?format=text` for text and metadata only. Pass `?chunk_id=...` to locate a cited passage. The source viewer requests `format=meta` and fetches the PNG separately with `X-API-Key`.
 - `PATCH /api/workspaces/{wid}/documents/{doc_id}/pages/{page_num}` accepts `{ "text": "..." }` and re-indexes only that page.
 
 ## Local Ollama models

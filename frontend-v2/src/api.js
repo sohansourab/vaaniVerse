@@ -26,13 +26,17 @@ function errorFrom(data, status) {
   return error;
 }
 
-export async function request(path, { method = "GET", body, timeoutMs } = {}) {
+async function fetchApi(path, { method = "GET", body, signal, timeoutMs } = {}) {
   const budget = timeoutMs ?? (String(path).includes("/ask") ? 105000 : 20000);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), budget);
-  let response;
+  const onAbort = () => controller.abort();
+  if (signal) {
+    if (signal.aborted) controller.abort();
+    else signal.addEventListener("abort", onAbort, { once: true });
+  }
   try {
-    response = await fetch(`/api${path}`, {
+    return await fetch(`/api${path}`, {
       method,
       credentials: "include",
       headers: headers(body === undefined ? {} : { "Content-Type": "application/json" }),
@@ -41,15 +45,38 @@ export async function request(path, { method = "GET", body, timeoutMs } = {}) {
     });
   } catch (err) {
     if (err && err.name === "AbortError") {
+      if (signal?.aborted) throw err;
       throw new Error("Answer generation failed or timed out. Try again.");
     }
     throw new Error("Cannot reach the local VāṇiVerse backend. Check that it is running.");
   } finally {
     clearTimeout(timer);
+    signal?.removeEventListener("abort", onAbort);
   }
+}
+
+export async function request(path, { method = "GET", body, signal, timeoutMs } = {}) {
+  const response = await fetchApi(path, { method, body, signal, timeoutMs });
   const data = await response.json().catch(() => null);
   if (!response.ok) throw errorFrom(data, response.status);
   return data;
+}
+
+export async function requestBlob(path, { signal, timeoutMs } = {}) {
+  const response = await fetchApi(path, { signal, timeoutMs });
+  if (!response.ok) {
+    const data = await response.json().catch(() => null);
+    throw errorFrom(data, response.status);
+  }
+  return response.blob();
+}
+
+export async function fetchPagePngUrl(wid, docId, pageNum, signal) {
+  const blob = await requestBlob(
+    `/workspaces/${encodeURIComponent(wid)}/documents/${encodeURIComponent(docId)}/pages/${pageNum}?format=png`,
+    { signal },
+  );
+  return URL.createObjectURL(blob);
 }
 
 export function uploadFiles(wid, files, onProgress) {
