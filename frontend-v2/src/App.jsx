@@ -196,7 +196,7 @@ export default function App() {
   useEffect(() => {
     loadWorkspaces();
     refreshOllama();
-    const timer = setInterval(refreshOllama, 15000);
+    const timer = setInterval(refreshOllama, 30000);
     return () => clearInterval(timer);
   }, [loadWorkspaces, refreshOllama]);
 
@@ -275,7 +275,7 @@ export default function App() {
       setProgress(job);
       let pollFailures = 0;
       while (job.status === "queued" || job.status === "running") {
-        await delay(500);
+        await delay(1500);
         try {
           job = await request(`/workspaces/${wid}/jobs/${job.id}`);
           pollFailures = 0;
