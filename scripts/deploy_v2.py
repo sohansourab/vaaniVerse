@@ -199,7 +199,7 @@ def serve(env: dict[str, str], host: str, port: int) -> int:
     env = offline_env(env)
     command = [
         sys.executable, "-m", "uvicorn", "backend.main:app",
-        "--host", host, "--port", str(port), "--workers", "1",
+        "--host", host, "--port", str(port), "--workers", "1", "--no-access-log",
     ]
     log(f"Starting VāṇiVerse on http://{'127.0.0.1' if host == '0.0.0.0' else host}:{port}")
     if os.name != "nt":
