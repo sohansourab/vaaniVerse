@@ -807,6 +807,7 @@ export default function App() {
           />
         </div>
       )}
+      <footer className="app-footer">vibe-coded by sohan with ♥</footer>
     </div>
   );
 }
