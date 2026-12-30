@@ -4,7 +4,7 @@ import SourceDrawer from "./SourceDrawer.jsx";
 import ModelPull from "./ModelPull.jsx";
 import VoiceInput from "./VoiceInput.jsx";
 import logoSrc from "../public/logo.png";
-import logoMotionSrc from "../public/animatedLogo.gif";
+import logoMotionSrc from "../public/animatedLogo.webp";
 
 const STARTERS = [
   { label: "తెలుగు", text: "ఈ పత్రంలోని ముఖ్యమైన విషయాలు ఏమిటి?", lang: "te" },

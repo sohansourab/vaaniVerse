@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import mimetypes
 import os
 import re
 import threading
@@ -40,6 +41,7 @@ from reasoning.prompter import build_prompt
 from reasoning.verify import verify_answer
 
 logger = logging.getLogger(__name__)
+mimetypes.add_type("image/webp", ".webp")
 
 SESSION_COOKIE = "vv_session"
 SESSION_RE = re.compile(r"^[0-9a-f]{32}$")
@@ -302,8 +304,15 @@ def create_app(root: Path | str | None = None) -> FastAPI:
             if origin and origin not in origins and origin != same_origin:
                 return JSONResponse(status_code=403, content={"detail": "Origin not allowed."})
         response = await call_next(request)
-        if request.url.path.startswith("/api/"):
+        path = request.url.path
+        if path.startswith("/api/"):
             response.headers["Cache-Control"] = "no-store"
+        elif path.startswith("/assets/"):
+            # Vite emits content-hashed filenames under /assets.
+            response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+        else:
+            # HTML shell and unhashed public copies must revalidate.
+            response.headers["Cache-Control"] = "no-cache"
         return response
 
     @app.middleware("http")
