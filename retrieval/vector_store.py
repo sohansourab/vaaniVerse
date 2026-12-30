@@ -2,6 +2,7 @@ import json
 import logging
 import os
 import tempfile
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -67,6 +68,15 @@ def _env_qdrant_timeout() -> float:
 
 _QDRANT_TIMEOUT_S_IMPORTED = _env_qdrant_timeout()
 QDRANT_TIMEOUT_S = _QDRANT_TIMEOUT_S_IMPORTED
+
+# Stable namespace so Qdrant point IDs survive process restarts. Python's
+# built-in hash() is salted per interpreter and must not be used as an ID.
+_QDRANT_POINT_NAMESPACE = uuid.UUID("8f3c2a10-6b47-4d91-9e5a-1c7b0d4e8f22")
+
+
+def qdrant_point_id(chunk_id: str) -> str:
+    """Return a deterministic UUID string for a chunk ID."""
+    return str(uuid.uuid5(_QDRANT_POINT_NAMESPACE, chunk_id))
 
 
 def _resolve_qdrant_timeout() -> float:
@@ -518,7 +528,7 @@ class QdrantVectorStore:
         for i, (chunk, vector) in enumerate(zip(chunks, vectors)):
             points.append(
                 qdrant_models.PointStruct(
-                    id      = abs(hash(chunk.chunk_id)) % (2**63),
+                    id      = qdrant_point_id(chunk.chunk_id),
                     vector  = vector.tolist(),
                     payload = {
                         "chunk_id": chunk.chunk_id,
@@ -576,14 +586,15 @@ class QdrantVectorStore:
             qdrant_filter = qdrant_models.Filter(must=must_conditions)
 
         try:
-            hits = self._client.search(
+            response = self._client.query_points(
                 collection_name = self.collection,
-                query_vector    = query_vector.tolist(),
+                query           = query_vector.tolist(),
                 limit           = top_k,
                 score_threshold = score_threshold,
                 query_filter    = qdrant_filter,
                 with_payload    = True,
             )
+            hits = response.points
         except Exception as exc:
             raise VectorStoreError(
                 "Qdrant search failed.",
@@ -608,17 +619,22 @@ class QdrantVectorStore:
     def remove_by_source(self, source: str) -> int:
         """Delete every point whose payload ``source`` matches."""
         self._ensure_collection()
+        source_filter = qdrant_models.Filter(
+            must=[qdrant_models.FieldCondition(
+                key="source",
+                match=qdrant_models.MatchValue(value=source),
+            )]
+        )
         try:
+            counted = self._client.count(
+                collection_name = self.collection,
+                count_filter    = source_filter,
+                exact           = True,
+            )
+            deleted = int(counted.count)
             self._client.delete(
                 collection_name = self.collection,
-                points_selector = qdrant_models.FilterSelector(
-                    filter=qdrant_models.Filter(
-                        must=[qdrant_models.FieldCondition(
-                            key="source",
-                            match=qdrant_models.MatchValue(value=source),
-                        )]
-                    )
-                ),
+                points_selector = qdrant_models.FilterSelector(filter=source_filter),
                 wait=True,
             )
         except Exception as exc:
@@ -626,8 +642,7 @@ class QdrantVectorStore:
                 "Qdrant delete-by-source failed.",
                 details={"error": str(exc), "collection": self.collection, "source": source},
             )
-        # Qdrant reports deletes asynchronously-ish; report what remains.
-        return 0
+        return deleted
 
     def catalog(self) -> list[dict]:
         """Scroll every point's payload — used to build the BM25 side of hybrid search."""
@@ -675,9 +690,18 @@ class QdrantVectorStore:
     def total_vectors(self) -> int:
         try:
             info = self._client.get_collection(self.collection)
-            return info.points_count
-        except Exception:
-            return 0
+        except Exception as exc:
+            raise VectorStoreError(
+                "Qdrant collection info failed.",
+                details={"error": str(exc), "collection": self.collection},
+            ) from exc
+        count = info.points_count
+        if count is None:
+            raise VectorStoreError(
+                "Qdrant collection info did not include a point count.",
+                details={"collection": self.collection},
+            )
+        return int(count)
 
 
 # ══════════════════════════════════════════════════════════════════════════════
