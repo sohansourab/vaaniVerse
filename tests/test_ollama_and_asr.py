@@ -82,6 +82,63 @@ def test_ollama_status_unreachable(client, monkeypatch):
     assert body["active_model"] == api.OLLAMA_MODEL
 
 
+def test_ollama_status_cached_within_ttl(client, monkeypatch):
+    seen = []
+
+    def get(url, **kwargs):
+        seen.append(url)
+        return httpx.Response(
+            200,
+            json={"models": [{"name": "qwen3.5:4b"}]},
+            request=httpx.Request("GET", url),
+        )
+
+    monkeypatch.setattr(api.httpx, "get", get)
+    first = client.get("/api/ollama/status")
+    second = client.get("/api/ollama/status")
+    assert first.status_code == 200
+    assert second.status_code == 200
+    assert first.json() == second.json()
+    assert first.json()["models"] == ["qwen3.5:4b"]
+    assert seen == [f"{api.OLLAMA_BASE_URL.rstrip('/')}/api/tags"]
+
+
+def test_ollama_status_cache_clears_and_pull_invalidates(client, monkeypatch):
+    seen = []
+    models = [{"name": "qwen3.5:4b"}]
+
+    def get(url, **kwargs):
+        seen.append(url)
+        return httpx.Response(
+            200,
+            json={"models": list(models)},
+            request=httpx.Request("GET", url),
+        )
+
+    monkeypatch.setattr(api.httpx, "get", get)
+    assert client.get("/api/ollama/status").json()["models"] == ["qwen3.5:4b"]
+    assert client.get("/api/ollama/status").json()["models"] == ["qwen3.5:4b"]
+    assert len(seen) == 1
+
+    api.clear_ollama_status_cache()
+    models.append({"name": "qwen2.5:7b"})
+    assert client.get("/api/ollama/status").json()["models"] == ["qwen3.5:4b", "qwen2.5:7b"]
+    assert len(seen) == 2
+
+    def handler(request):
+        events = [{"status": "pulling manifest"}, {"status": "success"}]
+        return httpx.Response(200, content="".join(json.dumps(e) + "\n" for e in events))
+
+    mock_pull(monkeypatch, handler)
+    models.append({"name": "llama3:latest"})
+    pull = client.post("/api/ollama/pull", json={"model": "llama3:latest"})
+    assert pull.status_code == 200, pull.text
+    assert client.get("/api/ollama/status").json()["models"] == [
+        "qwen3.5:4b", "qwen2.5:7b", "llama3:latest",
+    ]
+    assert len(seen) == 3
+
+
 def mock_pull(monkeypatch, handler):
     original = httpx.AsyncClient
 

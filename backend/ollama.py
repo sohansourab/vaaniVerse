@@ -28,7 +28,7 @@ class PullResponse(StreamingResponse):
             await self.cleanup()
 
 
-async def pull_model(base_url: str, model: str) -> StreamingResponse:
+async def pull_model(base_url: str, model: str, on_success=None) -> StreamingResponse:
     client = httpx.AsyncClient(timeout=httpx.Timeout(120.0, connect=3.0))
     response = None
     closed = False
@@ -102,6 +102,8 @@ async def pull_model(base_url: str, model: str) -> StreamingResponse:
                     output["done"] = True
                 yield _line(output)
                 if success:
+                    if on_success is not None:
+                        on_success()
                     return
             if not success:
                 yield _line({"error": "Ollama ended the download before reporting success."})

@@ -5,6 +5,7 @@ import logging
 import os
 import re
 import threading
+import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
@@ -143,7 +144,30 @@ def _public_ollama_url() -> str:
         return ""
 
 
-def ollama_status() -> dict:
+# Repeated UI polls and /ask model fallback should not hit Ollama every time.
+# Failures expire quickly so a recovered server is noticed without waiting a full success TTL.
+_OLLAMA_STATUS_SUCCESS_TTL_S = 20.0
+_OLLAMA_STATUS_FAILURE_TTL_S = 3.0
+_ollama_status_lock = threading.Lock()
+_ollama_status_cache: tuple[float, tuple[str, str], dict] | None = None
+_ollama_status_generation = 0
+
+
+def _copy_ollama_status(payload: dict) -> dict:
+    copied = dict(payload)
+    copied["models"] = list(payload.get("models") or [])
+    return copied
+
+
+def clear_ollama_status_cache() -> None:
+    """Drop the cached Ollama status so the next probe hits /api/tags."""
+    global _ollama_status_cache, _ollama_status_generation
+    with _ollama_status_lock:
+        _ollama_status_cache = None
+        _ollama_status_generation += 1
+
+
+def _probe_ollama_status() -> dict:
     result = {
         "available": False,
         "reachable": False,
@@ -169,6 +193,28 @@ def ollama_status() -> dict:
     except Exception:
         pass
     return result
+
+
+def ollama_status() -> dict:
+    global _ollama_status_cache
+    cache_key = (OLLAMA_BASE_URL, OLLAMA_MODEL)
+    now = time.monotonic()
+    with _ollama_status_lock:
+        cached = _ollama_status_cache
+        if cached is not None and cached[1] == cache_key and now < cached[0]:
+            return _copy_ollama_status(cached[2])
+        generation = _ollama_status_generation
+    result = _probe_ollama_status()
+    ttl = (
+        _OLLAMA_STATUS_SUCCESS_TTL_S
+        if result["available"]
+        else _OLLAMA_STATUS_FAILURE_TTL_S
+    )
+    stored = _copy_ollama_status(result)
+    with _ollama_status_lock:
+        if generation == _ollama_status_generation:
+            _ollama_status_cache = (time.monotonic() + ttl, cache_key, stored)
+    return _copy_ollama_status(stored)
 
 
 class PullRequest(BaseModel):
@@ -250,6 +296,7 @@ def redact(value, key: str):
 
 
 def create_app(root: Path | str | None = None) -> FastAPI:
+    clear_ollama_status_cache()
     workspace_root = Path(
         root or os.getenv("VAANIVERSE_WORKSPACES_DIR") or (BASE_DIR / "workspaces")
     )
@@ -368,7 +415,9 @@ def create_app(root: Path | str | None = None) -> FastAPI:
     @router.post("/ollama/pull")
     async def pull_ollama_model(body: PullRequest):
         from backend.ollama import pull_model
-        return await pull_model(OLLAMA_BASE_URL, body.model)
+        return await pull_model(
+            OLLAMA_BASE_URL, body.model, on_success=clear_ollama_status_cache
+        )
 
     @router.get("/asr/status")
     def get_asr_status():
