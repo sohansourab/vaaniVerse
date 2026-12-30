@@ -991,7 +991,7 @@ class VectorStore:
         if len(variants) > 1:
             from retrieval import embeddings
             if embed is embeddings.embed_query:
-                batch = embeddings.embed_texts(variants, show_progress=False)
+                batch = embeddings.embed_query_texts(variants)
                 precomputed = {q: np.asarray(v, dtype=np.float32) for q, v in zip(variants, batch)}
                 embed = precomputed.__getitem__
 

@@ -1,5 +1,7 @@
 import logging
 import os
+import threading
+from collections import OrderedDict
 from typing import Union
 
 import numpy as np
@@ -96,6 +98,54 @@ def _load_model(model_name: str, device: str) -> BGEM3FlagModel:
 def get_model() -> BGEM3FlagModel:
     """Public accessor — returns the cached BGE-M3 model instance."""
     return _load_model(EMBEDDING_MODEL_NAME, EMBEDDING_DEVICE)
+
+
+# ── Query embedding cache ──────────────────────────────────────────────────────
+# Dedicated LRU for query / query-variant dense vectors. Document-chunk
+# embedding (embed_texts / embed_chunks) never reads or writes this cache.
+QUERY_EMBEDDING_CACHE_SIZE: int = 256
+
+_QUERY_CACHE: OrderedDict[str, np.ndarray] = OrderedDict()
+_QUERY_CACHE_LOCK = threading.Lock()
+
+
+def clear_query_embedding_cache() -> None:
+    """Drop every cached query vector. Used by tests and process resets."""
+    with _QUERY_CACHE_LOCK:
+        _QUERY_CACHE.clear()
+
+
+def _query_cache_get(key: str) -> np.ndarray | None:
+    """Return a copy of the cached vector for ``key``, or None on a miss."""
+    with _QUERY_CACHE_LOCK:
+        cached = _QUERY_CACHE.get(key)
+        if cached is None:
+            return None
+        _QUERY_CACHE.move_to_end(key)
+        return cached.copy()
+
+
+def _query_cache_put(key: str, vector: np.ndarray) -> None:
+    """Store a copy of ``vector`` under ``key`` and evict LRU overflow."""
+    stored = np.array(vector, dtype=np.float32, copy=True)
+    with _QUERY_CACHE_LOCK:
+        _QUERY_CACHE[key] = stored
+        _QUERY_CACHE.move_to_end(key)
+        maxsize = QUERY_EMBEDDING_CACHE_SIZE
+        if maxsize <= 0:
+            _QUERY_CACHE.clear()
+            return
+        while len(_QUERY_CACHE) > maxsize:
+            _QUERY_CACHE.popitem(last=False)
+
+
+def _dense_query_vector(output: dict) -> np.ndarray:
+    dense = output["dense_vecs"]
+    if isinstance(dense, torch.Tensor):
+        dense = dense.cpu().float().numpy()
+    else:
+        dense = np.array(dense, dtype=np.float32)
+    return dense[0]
 
 
 # ── Core embedding functions ───────────────────────────────────────────────────
@@ -251,6 +301,13 @@ def embed_query(
             details={"query": query},
         )
 
+    # Sparse callers skip the dense-only query cache so lexical weights stay
+    # paired with a freshly encoded dense vector.
+    if not return_sparse:
+        cached = _query_cache_get(query)
+        if cached is not None:
+            return cached
+
     model = get_model()
 
     try:
@@ -268,20 +325,51 @@ def embed_query(
             details={"query_snippet": query[:80], "error": str(exc)},
         )
 
-    dense = output["dense_vecs"]
-
-    if isinstance(dense, torch.Tensor):
-        dense = dense.cpu().float().numpy()
-    else:
-        dense = np.array(dense, dtype=np.float32)
-
-    dense = dense[0]  # shape: (1024,)
+    dense = _dense_query_vector(output)  # shape: (1024,)
 
     if return_sparse:
         sparse = output.get("lexical_weights", [{}])[0]
         return dense, sparse
 
-    return dense
+    _query_cache_put(query, dense)
+    return dense.copy()
+
+
+def embed_query_texts(texts: list[str]) -> np.ndarray:
+    """
+    Embed query-variant strings, reusing the dedicated query cache.
+
+    Used by expanded / RRF retrieval, which previously batch-encoded variants
+    through ``embed_texts``. Cache keys are the strings as passed to encode
+    (no extra normalization). Misses are encoded with ``embed_texts`` so a
+    cold batch stays bitwise-identical to the uncached retrieval path.
+    Document ingest must keep calling ``embed_texts`` / ``embed_chunks``.
+    """
+    if not texts:
+        raise EmbeddingError(
+            "embed_query_texts() received an empty list.",
+            details={"texts_count": 0},
+        )
+
+    results: list[np.ndarray | None] = [None] * len(texts)
+    missing_index: list[int] = []
+    missing_texts: list[str] = []
+
+    for i, text in enumerate(texts):
+        cached = _query_cache_get(text)
+        if cached is not None:
+            results[i] = cached
+        else:
+            missing_index.append(i)
+            missing_texts.append(text)
+
+    if missing_texts:
+        encoded = embed_texts(missing_texts, show_progress=False)
+        for i, text, vector in zip(missing_index, missing_texts, encoded):
+            _query_cache_put(text, vector)
+            results[i] = np.array(vector, dtype=np.float32, copy=True)
+
+    return np.vstack(results)
 
 
 # ── Similarity utilities ───────────────────────────────────────────────────────
