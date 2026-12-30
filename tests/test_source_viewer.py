@@ -251,3 +251,177 @@ def test_patch_failure_and_validation_preserve_index(env, monkeypatch):
     assert bilingual.status_code == 200
     assert bilingual.json()["text"] == mixed
     assert manager._load(wid).index.catalog()[0]["text"] == mixed
+
+
+def _count_rasterize(monkeypatch):
+    calls = []
+    original = pymupdf.Page.get_pixmap
+
+    def tracked(self, *args, **kwargs):
+        calls.append(1)
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(pymupdf.Page, "get_pixmap", tracked)
+    return calls
+
+
+def test_page_png_cache_hit_skips_rasterize(env, monkeypatch):
+    client, manager = env["client"], env["manager"]
+    wid = workspace(client)
+    doc = upload(client, wid, ("book.pdf", pdf(ALPHA, BETA))).json()["documents"][0]
+    renders = _count_rasterize(monkeypatch)
+
+    first = manager.get_page(wid, doc["id"], 1, include_image=True)
+    second = manager.get_page(wid, doc["id"], 1, include_image=True)
+    assert first["image"] == second["image"]
+    assert (first["image_width"], first["image_height"]) == (
+        second["image_width"], second["image_height"]
+    )
+    assert renders == [1]
+    assert manager._png_cache
+    key = next(iter(manager._png_cache))
+    assert key[0] == str(manager.root)
+    assert key[1] == wid
+    assert key[2] == doc["id"]
+    assert key[3] == 1
+    assert key[4] == key[5]
+    cached = manager._png_cache[key]
+    assert cached.png.startswith(PNG)
+    assert "highlights" not in cached.__dict__
+
+    raw = manager.get_page(wid, doc["id"], 1, include_image=True, raw_image=True)
+    assert raw == cached.png
+    assert renders == [1]
+
+    text_only = manager.get_page(wid, doc["id"], 1, include_image=False)
+    assert "image" not in text_only
+    assert renders == [1]
+
+
+def test_page_png_cache_invalidates_after_edit_and_delete(env, monkeypatch):
+    client, manager = env["client"], env["manager"]
+    wid = workspace(client)
+    doc = upload(client, wid, ("book.pdf", pdf(ALPHA, BETA))).json()["documents"][0]
+    renders = _count_rasterize(monkeypatch)
+
+    manager.get_page(wid, doc["id"], 1, include_image=True)
+    manager.get_page(wid, doc["id"], 2, include_image=True)
+    assert renders == [1, 1]
+    manager.get_page(wid, doc["id"], 1, include_image=True)
+    assert renders == [1, 1]
+
+    saved = client.patch(
+        f"{pages_url(wid, doc['id'])}/1", json={"text": CORRECTED}
+    )
+    assert saved.status_code == 200, saved.text
+    assert manager._cached_page_png(
+        wid, doc["id"], 1, manager.path(wid) / "pdfs" / f"{doc['id']}.pdf"
+    ) is None
+    edited = manager.get_page(wid, doc["id"], 1, include_image=True)
+    assert edited["text"] == CORRECTED
+    assert renders == [1, 1, 1]
+    manager.get_page(wid, doc["id"], 2, include_image=True)
+    assert renders == [1, 1, 1]
+
+    assert client.delete(f"/api/workspaces/{wid}/documents/{doc['id']}").status_code == 200
+    assert not any(key[2] == doc["id"] for key in manager._png_cache)
+    assert client.get(f"{pages_url(wid, doc['id'])}/1").status_code == 404
+
+
+def test_page_png_cache_keys_are_isolated(env, monkeypatch, tmp_path):
+    client, manager = env["client"], env["manager"]
+    a, b = workspace(client, "A"), workspace(client, "B")
+    shared = pdf(ALPHA, BETA)
+    doc_a = upload(client, a, ("book.pdf", shared)).json()["documents"][0]
+    doc_b = upload(client, b, ("book.pdf", shared)).json()["documents"][0]
+    renders = _count_rasterize(monkeypatch)
+
+    manager.get_page(a, doc_a["id"], 1, include_image=True)
+    manager.get_page(a, doc_a["id"], 2, include_image=True)
+    manager.get_page(b, doc_b["id"], 1, include_image=True)
+    assert renders == [1, 1, 1]
+
+    keys = list(manager._png_cache)
+    assert len(keys) == 3
+    assert {key[0] for key in keys} == {str(manager.root)}
+    assert {(key[1], key[2], key[3]) for key in keys} == {
+        (a, doc_a["id"], 1),
+        (a, doc_a["id"], 2),
+        (b, doc_b["id"], 1),
+    }
+    zooms = {key[4:] for key in keys}
+    assert all(len(pair) == 2 and pair[0] == pair[1] for pair in zooms)
+
+    other = ws.WorkspaceManager(tmp_path / "other-root")
+    other_wid = other.create("Other")["id"]
+    other_doc = uuid_upload(other, other_wid, shared)
+    other.get_page(other_wid, other_doc, 1, include_image=True)
+    assert renders == [1, 1, 1, 1]
+    assert all(key[0] == str(other.root) for key in other._png_cache)
+    assert str(manager.root) not in {key[0] for key in other._png_cache}
+    assert manager._cached_page_png(
+        a, doc_a["id"], 1, manager.path(a) / "pdfs" / f"{doc_a['id']}.pdf"
+    ) is not None
+    assert other._cached_page_png(
+        a, doc_a["id"], 1, manager.path(a) / "pdfs" / f"{doc_a['id']}.pdf"
+    ) is None
+
+    manager.get_page(a, doc_a["id"], 1, include_image=True)
+    assert renders == [1, 1, 1, 1]
+
+
+def uuid_upload(manager, wid, content):
+    doc_id = "a" * 32
+    path = manager.stage(wid, doc_id)
+    path.write_bytes(content)
+    document, duplicate = manager._index_upload(
+        wid, {"id": doc_id, "filename": "book.pdf"}, lambda *args, **kwargs: None
+    )
+    assert duplicate is False
+    return document["id"]
+
+
+def test_page_png_cache_misses_when_pdf_is_replaced(env, monkeypatch):
+    client, manager = env["client"], env["manager"]
+    wid = workspace(client)
+    doc = upload(client, wid, ("book.pdf", pdf(ALPHA))).json()["documents"][0]
+    path = manager.path(wid) / "pdfs" / f"{doc['id']}.pdf"
+    renders = _count_rasterize(monkeypatch)
+
+    first = manager.get_page(wid, doc["id"], 1, include_image=True, raw_image=True)
+    assert renders == [1]
+    path.write_bytes(pdf(BETA))
+    second = manager.get_page(wid, doc["id"], 1, include_image=True, raw_image=True)
+    assert renders == [1, 1]
+    assert first != second
+
+
+def test_page_png_cache_evicts_lru_pages(env, monkeypatch):
+    client, manager = env["client"], env["manager"]
+    monkeypatch.setattr(ws, "PAGE_PNG_CACHE_MAX_PAGES", 1)
+    wid = workspace(client)
+    doc = upload(client, wid, ("book.pdf", pdf(ALPHA, BETA))).json()["documents"][0]
+    renders = _count_rasterize(monkeypatch)
+
+    manager.get_page(wid, doc["id"], 1, include_image=True)
+    manager.get_page(wid, doc["id"], 2, include_image=True)
+    assert len(manager._png_cache) == 1
+    manager.get_page(wid, doc["id"], 1, include_image=True)
+    assert renders == [1, 1, 1]
+
+
+def test_cached_png_still_computes_citation_highlights(env, monkeypatch):
+    client, manager = env["client"], env["manager"]
+    wid = workspace(client)
+    doc = upload(client, wid, ("book.pdf", pdf(ALPHA))).json()["documents"][0]
+    chunk = manager._load(wid).index.catalog()[0]
+    renders = _count_rasterize(monkeypatch)
+
+    plain = manager.get_page(wid, doc["id"], 1, include_image=True)
+    cited = manager.get_page(
+        wid, doc["id"], 1, include_image=True, chunk_id=chunk["chunk_id"]
+    )
+    assert renders == [1]
+    assert cited["image"] == plain["image"]
+    assert cited["highlights"]
+    assert plain["highlights"] == []

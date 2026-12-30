@@ -13,6 +13,7 @@ import shutil
 import tempfile
 import threading
 import uuid
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -48,6 +49,11 @@ ID_RE = re.compile(r"^[0-9a-f]{32}$")
 
 # PyMuPDF is not thread-safe; serialize parsing and model inference across workspaces.
 _MODEL_LOCK = threading.RLock()
+
+# Rendered source-page PNGs. Highlights stay out of this cache because they
+# depend on the cited chunk/passage. Bound by page count and encoded size.
+PAGE_PNG_CACHE_MAX_PAGES = 48
+PAGE_PNG_CACHE_MAX_BYTES = 32 * 1024 * 1024
 
 
 class WorkspaceError(Exception):
@@ -190,6 +196,16 @@ def passage_highlights(page, passage: str) -> list[dict]:
             "height": round(rect.height / bounds.height, 6),
         })
     return result
+
+
+@dataclass(frozen=True)
+class CachedPagePng:
+    png: bytes
+    width: int
+    height: int
+    zoom: float
+    mtime_ns: int
+    size: int
 
 
 class WorkspaceIndex(VectorStore):
@@ -339,6 +355,9 @@ class WorkspaceManager:
         self._cache: dict[str, WorkspaceState] = {}
         self._pending: dict[str, set[str]] = {}
         self.jobs: dict[str, dict] = {}
+        self._png_lock = threading.Lock()
+        self._png_cache: OrderedDict[tuple, CachedPagePng] = OrderedDict()
+        self._png_cache_bytes = 0
 
     def path(self, wid: str) -> Path:
         if not isinstance(wid, str) or not ID_RE.fullmatch(wid):
@@ -408,6 +427,8 @@ class WorkspaceManager:
                     pdf.unlink()
                 except OSError:
                     logger.warning("Could not remove unused PDF in workspace %s", wid)
+                else:
+                    self._invalidate_page_pngs(wid, pdf.stem)
 
     def _commit(
         self,
@@ -473,6 +494,7 @@ class WorkspaceManager:
                     (self.path(wid) / "pdfs" / f"{doc_id}.pdf").unlink(missing_ok=True)
                 except OSError:
                     logger.warning("Could not remove unused PDF in workspace %s", wid)
+                self._invalidate_page_pngs(wid, doc_id)
 
     # ── Jobs ────────────────────────────────────────────────────────────────
 
@@ -719,6 +741,102 @@ class WorkspaceManager:
                 return document, page
         raise WorkspaceError(404, "Page not found.")
 
+    def _page_png_prefix(self, wid: str, doc_id: str, page_num: int) -> tuple:
+        # Include the manager root so session workspaces cannot share PNGs.
+        return (str(self.root), wid, doc_id, int(page_num))
+
+    def _page_png_key(
+        self, wid: str, doc_id: str, page_num: int, zoom: float
+    ) -> tuple:
+        scale = round(float(zoom), 6)
+        # Matrix(zoom, zoom) is the render transform used by get_page.
+        return (*self._page_png_prefix(wid, doc_id, page_num), scale, scale)
+
+    def _cached_page_png(
+        self, wid: str, doc_id: str, page_num: int, path: Path
+    ) -> CachedPagePng | None:
+        prefix = self._page_png_prefix(wid, doc_id, page_num)
+        try:
+            stat = path.stat()
+        except OSError:
+            return None
+        with self._png_lock:
+            stale = []
+            hit = None
+            for key in reversed(self._png_cache):
+                if key[:4] != prefix:
+                    continue
+                entry = self._png_cache[key]
+                if entry.mtime_ns != stat.st_mtime_ns or entry.size != stat.st_size:
+                    stale.append(key)
+                    continue
+                self._png_cache.move_to_end(key)
+                hit = entry
+                break
+            for key in stale:
+                dropped = self._png_cache.pop(key)
+                self._png_cache_bytes -= len(dropped.png)
+            return hit
+
+    def _store_page_png(
+        self,
+        wid: str,
+        doc_id: str,
+        page_num: int,
+        zoom: float,
+        png: bytes,
+        width: int,
+        height: int,
+        path: Path,
+    ) -> None:
+        if not png or len(png) > PAGE_PNG_CACHE_MAX_BYTES:
+            return
+        try:
+            stat = path.stat()
+        except OSError:
+            return
+        key = self._page_png_key(wid, doc_id, page_num, zoom)
+        entry = CachedPagePng(
+            png=png,
+            width=width,
+            height=height,
+            zoom=float(zoom),
+            mtime_ns=stat.st_mtime_ns,
+            size=stat.st_size,
+        )
+        with self._png_lock:
+            previous = self._png_cache.pop(key, None)
+            if previous is not None:
+                self._png_cache_bytes -= len(previous.png)
+            self._png_cache[key] = entry
+            self._png_cache_bytes += len(png)
+            while self._png_cache and (
+                len(self._png_cache) > PAGE_PNG_CACHE_MAX_PAGES
+                or self._png_cache_bytes > PAGE_PNG_CACHE_MAX_BYTES
+            ):
+                _, evicted = self._png_cache.popitem(last=False)
+                self._png_cache_bytes -= len(evicted.png)
+
+    def _invalidate_page_pngs(
+        self,
+        wid: str,
+        doc_id: str | None = None,
+        page_num: int | None = None,
+    ) -> None:
+        root = str(self.root)
+        with self._png_lock:
+            drop = [
+                key
+                for key in self._png_cache
+                if key[0] == root
+                and key[1] == wid
+                and (doc_id is None or key[2] == doc_id)
+                and (page_num is None or key[3] == page_num)
+            ]
+            for key in drop:
+                entry = self._png_cache.pop(key)
+                self._png_cache_bytes -= len(entry.png)
+
     def list_pages(self, wid: str, doc_id: str) -> dict:
         with self.lock(wid):
             state = self._load(wid)
@@ -776,35 +894,60 @@ class WorkspaceManager:
             path = (directory / f"{doc_id}.pdf").resolve()
             if path.parent != directory or not path.is_file():
                 raise WorkspaceError(404, "Original PDF not found.")
-            with _MODEL_LOCK:
-                try:
-                    with pymupdf.open(str(path)) as pdf:
-                        if page_num > pdf.page_count:
-                            raise WorkspaceError(404, "Page not found.")
-                        pdf_page = pdf.load_page(page_num - 1)
-                        width, height = pdf_page.rect.width, pdf_page.rect.height
-                        if width <= 0 or height <= 0:
-                            raise ValueError("Invalid page dimensions.")
-                        # Keep rendering memory bounded for unusually large pages.
-                        zoom = min(1.6, 2000.0 / max(width, height))
-                        pixmap = pdf_page.get_pixmap(
-                            matrix=pymupdf.Matrix(zoom, zoom),
-                            colorspace=pymupdf.csRGB,
-                            alpha=False,
-                        )
-                        png = pixmap.tobytes("png")
-                        highlights = passage_highlights(pdf_page, passage)
-                except WorkspaceError:
-                    raise
-                except Exception:
-                    logger.error("Could not render page in workspace %s", wid)
-                    raise WorkspaceError(422, "Could not render this PDF page.") from None
+            cached = self._cached_page_png(wid, doc_id, page_num, path)
+            png = None
+            image_width = image_height = None
+            highlights: list[dict] = []
+            # Highlights depend on chunk_id/passage, so a PNG hit still opens
+            # the PDF when a citation needs boxes. Rasterize only on a miss.
+            if cached is not None and (raw_image or not passage):
+                png = cached.png
+                image_width, image_height = cached.width, cached.height
+            else:
+                with _MODEL_LOCK:
+                    try:
+                        with pymupdf.open(str(path)) as pdf:
+                            if page_num > pdf.page_count:
+                                raise WorkspaceError(404, "Page not found.")
+                            pdf_page = pdf.load_page(page_num - 1)
+                            width, height = pdf_page.rect.width, pdf_page.rect.height
+                            if width <= 0 or height <= 0:
+                                raise ValueError("Invalid page dimensions.")
+                            # Keep rendering memory bounded for unusually large pages.
+                            zoom = min(1.6, 2000.0 / max(width, height))
+                            if cached is None:
+                                pixmap = pdf_page.get_pixmap(
+                                    matrix=pymupdf.Matrix(zoom, zoom),
+                                    colorspace=pymupdf.csRGB,
+                                    alpha=False,
+                                )
+                                png = pixmap.tobytes("png")
+                                image_width, image_height = pixmap.width, pixmap.height
+                                self._store_page_png(
+                                    wid,
+                                    doc_id,
+                                    page_num,
+                                    zoom,
+                                    png,
+                                    image_width,
+                                    image_height,
+                                    path,
+                                )
+                            else:
+                                png = cached.png
+                                image_width, image_height = cached.width, cached.height
+                            highlights = passage_highlights(pdf_page, passage)
+                    except WorkspaceError:
+                        raise
+                    except Exception:
+                        logger.error("Could not render page in workspace %s", wid)
+                        raise WorkspaceError(422, "Could not render this PDF page.") from None
             if raw_image:
                 return png
             result.update({
                 "image": "data:image/png;base64," + base64.b64encode(png).decode("ascii"),
-                "image_width": pixmap.width,
-                "image_height": pixmap.height,
+                "image_width": image_width,
+                "image_height": image_height,
                 "highlights": highlights,
             })
             return result
@@ -905,6 +1048,7 @@ class WorkspaceManager:
                 {**state.documents, doc_id: updated_document},
                 {**state.pages, doc_id: doc_pages},
             )
+            self._invalidate_page_pngs(wid, doc_id, page_num)
             return {
                 "workspace_id": wid,
                 "doc_id": doc_id,
@@ -927,6 +1071,7 @@ class WorkspaceManager:
             documents = {k: v for k, v in state.documents.items() if k != doc_id}
             pages = {k: v for k, v in state.pages.items() if k != doc_id}
             self._commit(wid, state, index, documents, pages)
+            self._invalidate_page_pngs(wid, doc_id)
             return {"status": "deleted", "id": doc_id, "removed_chunks": removed}
 
     def resolve_documents(self, state: WorkspaceState, doc_ids: list[str] | None) -> list[str]:
