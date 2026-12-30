@@ -5,7 +5,9 @@ import logging
 import os
 import re
 import threading
+import time
 import uuid
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -43,6 +45,11 @@ logger = logging.getLogger(__name__)
 
 SESSION_COOKIE = "vv_session"
 SESSION_RE = re.compile(r"^[0-9a-f]{32}$")
+# In-memory session managers are cheap to rebuild from disk. Keep idle ones
+# from accumulating forever, but never drop a manager that still owns a job.
+SESSION_IDLE_TTL_SECONDS = 30 * 60
+SESSION_MANAGER_LIMIT = 64
+_ACTIVE_JOB_STATUSES = frozenset({"queued", "running"})
 
 
 def _flag_on(name: str) -> bool:
@@ -254,24 +261,96 @@ def create_app(root: Path | str | None = None) -> FastAPI:
         root or os.getenv("VAANIVERSE_WORKSPACES_DIR") or (BASE_DIR / "workspaces")
     )
     manager = WorkspaceManager(workspace_root)
-    session_managers: dict[str, WorkspaceManager] = {}
+    session_managers: OrderedDict[str, WorkspaceManager] = OrderedDict()
+    session_last_used: dict[str, float] = {}
+    session_refs: dict[str, int] = {}
     session_guard = threading.Lock()
     executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vaaniverse-index")
+
+    def manager_has_active_jobs(cached: WorkspaceManager) -> bool:
+        with cached._guard:
+            return any(
+                job.get("status") in _ACTIVE_JOB_STATUSES
+                for job in cached.jobs.values()
+            )
+
+    def session_is_pinned(session_id: str, cached: WorkspaceManager) -> bool:
+        return session_refs.get(session_id, 0) > 0 or manager_has_active_jobs(cached)
+
+    def drop_session_manager(session_id: str) -> None:
+        session_managers.pop(session_id, None)
+        session_last_used.pop(session_id, None)
+
+    def evict_idle_session_managers(keep: str | None = None) -> None:
+        now = time.monotonic()
+        ttl = float(SESSION_IDLE_TTL_SECONDS)
+        for session_id, cached in list(session_managers.items()):
+            if session_id == keep or session_is_pinned(session_id, cached):
+                continue
+            last_used = session_last_used.get(session_id, 0.0)
+            if ttl <= 0 or (now - last_used) >= ttl:
+                drop_session_manager(session_id)
+        limit = int(SESSION_MANAGER_LIMIT)
+        if limit <= 0:
+            return
+        while len(session_managers) > limit:
+            victim = None
+            for session_id, cached in session_managers.items():
+                if session_id == keep or session_is_pinned(session_id, cached):
+                    continue
+                victim = session_id
+                break
+            if victim is None:
+                break
+            drop_session_manager(victim)
 
     def manager_for_session(session_id: str) -> WorkspaceManager:
         if not SESSION_RE.fullmatch(session_id):
             raise WorkspaceError(404, "Workspace not found.")
         with session_guard:
+            evict_idle_session_managers(keep=session_id)
             cached = session_managers.get(session_id)
             if cached is None:
+                # Reload only this cookie's directory. A missing cookie never
+                # reuses another browser's manager.
                 cached = WorkspaceManager(workspace_root / "sessions" / session_id)
                 session_managers[session_id] = cached
+            session_managers.move_to_end(session_id)
+            session_last_used[session_id] = time.monotonic()
+            session_refs[session_id] = session_refs.get(session_id, 0) + 1
             return cached
+
+    def release_request_session(request: Request) -> None:
+        session_id = getattr(request.state, "vv_session", "")
+        cached = getattr(request.state, "vv_manager", None)
+        if not session_id or cached is None:
+            return
+        with session_guard:
+            remaining = session_refs.get(session_id, 1) - 1
+            if remaining > 0:
+                session_refs[session_id] = remaining
+            else:
+                session_refs.pop(session_id, None)
+            # Cookie-less reads mint a new id every time. Drop the empty manager
+            # unless a write created the session tree or a job is still running.
+            if (
+                getattr(request.state, "vv_session_fresh", False)
+                and session_managers.get(session_id) is cached
+                and not cached.root.is_dir()
+                and not manager_has_active_jobs(cached)
+                and session_refs.get(session_id, 0) == 0
+            ):
+                drop_session_manager(session_id)
 
     def current_manager(request: Request) -> WorkspaceManager:
         if not session_isolation_enabled():
             return manager
-        return manager_for_session(request.state.vv_session)
+        existing = getattr(request.state, "vv_manager", None)
+        if existing is not None:
+            return existing
+        cached = manager_for_session(request.state.vv_session)
+        request.state.vv_manager = cached
+        return cached
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -280,6 +359,7 @@ def create_app(root: Path | str | None = None) -> FastAPI:
 
     app = FastAPI(title="VāṇiVerse v2 API", version="2.0.0", lifespan=lifespan)
     app.state.workspaces = manager
+    app.state.session_managers = session_managers
 
     configured = os.getenv("VAANIVERSE_V2_CORS_ORIGINS", "")
     origins = [o.strip() for o in configured.split(",") if o.strip()] or DEFAULT_ORIGINS
@@ -313,17 +393,21 @@ def create_app(root: Path | str | None = None) -> FastAPI:
         supplied = request.cookies.get(SESSION_COOKIE, "")
         session_id = supplied if SESSION_RE.fullmatch(supplied) else uuid.uuid4().hex
         request.state.vv_session = session_id
-        response = await call_next(request)
-        if supplied != session_id:
-            response.set_cookie(
-                SESSION_COOKIE,
-                session_id,
-                httponly=True,
-                samesite="lax",
-                secure=request.url.scheme == "https",
-                path="/",
-            )
-        return response
+        request.state.vv_session_fresh = supplied != session_id
+        try:
+            response = await call_next(request)
+            if supplied != session_id:
+                response.set_cookie(
+                    SESSION_COOKIE,
+                    session_id,
+                    httponly=True,
+                    samesite="lax",
+                    secure=request.url.scheme == "https",
+                    path="/",
+                )
+            return response
+        finally:
+            release_request_session(request)
 
     app.add_middleware(
         CORSMiddleware,

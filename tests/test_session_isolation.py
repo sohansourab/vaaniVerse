@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import hashlib
+import threading
+import time
 
 import numpy as np
 import pymupdf
@@ -109,3 +111,136 @@ def test_public_demo_skips_the_owner_api_key(isolated, monkeypatch):
         assert client.get("/api/workspaces").status_code == 401
         monkeypatch.setenv("V2_PUBLIC_DEMO", "on")
         assert client.get("/api/workspaces").status_code == 200
+
+
+def _session_dirs(root):
+    sessions = root / "sessions"
+    if not sessions.is_dir():
+        return []
+    return [path for path in sessions.iterdir() if path.is_dir()]
+
+
+def test_returning_cookie_reloads_workspace_after_manager_eviction(isolated, monkeypatch):
+    monkeypatch.setattr(api, "SESSION_IDLE_TTL_SECONDS", 0)
+    app = isolated["app"]
+    with TestClient(app) as client:
+        created = client.post("/api/workspaces", json={"name": "Persisted"})
+        assert created.status_code == 201, created.text
+        wid = created.json()["id"]
+        cookie = client.cookies.get("vv_session")
+        assert cookie and api.SESSION_RE.fullmatch(cookie)
+        session_dir = isolated["root"] / "sessions" / cookie
+        assert (session_dir / wid / "workspace.json").is_file()
+
+        listed = client.get("/api/workspaces")
+        assert listed.status_code == 200
+        assert [item["id"] for item in listed.json()["workspaces"]] == [wid]
+        assert cookie in app.state.session_managers
+
+        with TestClient(app) as other:
+            other.get("/api/workspaces")
+        assert cookie not in app.state.session_managers
+        assert session_dir.is_dir()
+        assert (session_dir / wid / "workspace.json").is_file()
+
+        again = client.get("/api/workspaces")
+        assert again.status_code == 200
+        assert [item["id"] for item in again.json()["workspaces"]] == [wid]
+        assert client.cookies.get("vv_session") == cookie
+
+
+def test_two_cookies_stay_isolated_after_manager_eviction(isolated, monkeypatch):
+    monkeypatch.setattr(api, "SESSION_IDLE_TTL_SECONDS", 0)
+    app = isolated["app"]
+    with TestClient(app) as first, TestClient(app) as second:
+        created = first.post("/api/workspaces", json={"name": "Visitor A"})
+        assert created.status_code == 201, created.text
+        wid = created.json()["id"]
+        first_cookie = first.cookies.get("vv_session")
+
+        second_list = second.get("/api/workspaces")
+        assert second_list.status_code == 200
+        assert second_list.json() == {"workspaces": []}
+        second_cookie = second.cookies.get("vv_session")
+        assert first_cookie and second_cookie and first_cookie != second_cookie
+        assert second.get(f"/api/workspaces/{wid}/documents").status_code == 404
+
+        visible = first.get("/api/workspaces").json()["workspaces"]
+        assert [item["id"] for item in visible] == [wid]
+        assert first.cookies.get("vv_session") == first_cookie
+
+
+def test_background_job_manager_is_not_evicted(isolated, monkeypatch):
+    monkeypatch.setattr(api, "SESSION_IDLE_TTL_SECONDS", 0)
+    monkeypatch.setattr(api, "SESSION_MANAGER_LIMIT", 1)
+    started = threading.Event()
+    release = threading.Event()
+    original = ws.parse_document
+
+    def blocked(path, **kwargs):
+        started.set()
+        assert release.wait(timeout=15)
+        return original(path, **kwargs)
+
+    monkeypatch.setattr(ws, "parse_document", blocked)
+    app = isolated["app"]
+    with TestClient(app) as owner, TestClient(app) as other:
+        wid = owner.post("/api/workspaces", json={"name": "Busy"}).json()["id"]
+        cookie = owner.cookies.get("vv_session")
+        uploaded = owner.post(
+            f"/api/workspaces/{wid}/documents",
+            files=[("files", ("alpha.pdf", pdf("The Alpha temple has granite pillars."), "application/pdf"))],
+            params={"background": "true"},
+        )
+        assert uploaded.status_code == 202, uploaded.text
+        job_id = uploaded.json()["id"]
+        assert started.wait(timeout=10)
+
+        other.get("/api/workspaces")
+        assert cookie in app.state.session_managers
+        polled = owner.get(f"/api/workspaces/{wid}/jobs/{job_id}")
+        assert polled.status_code == 200, polled.text
+        assert polled.json()["status"] in {"queued", "running"}
+
+        release.set()
+        deadline = time.time() + 20
+        job = polled.json()
+        while time.time() < deadline:
+            job = owner.get(f"/api/workspaces/{wid}/jobs/{job_id}").json()
+            if job["status"] not in ("queued", "running"):
+                break
+            time.sleep(0.05)
+        assert job["status"] == "completed", job
+
+
+def test_cookie_less_workspace_reads_do_not_create_session_directories(isolated):
+    app = isolated["app"]
+    root = isolated["root"]
+    before_dirs = len(_session_dirs(root))
+    before_managers = len(app.state.session_managers)
+    issued = set()
+    with TestClient(app) as client:
+        for _ in range(50):
+            client.cookies.clear()
+            response = client.get("/api/workspaces")
+            assert response.status_code == 200
+            assert response.json() == {"workspaces": []}
+            cookie = response.cookies.get("vv_session")
+            assert cookie and api.SESSION_RE.fullmatch(cookie)
+            issued.add(cookie)
+    assert len(issued) == 50
+    assert len(_session_dirs(root)) == before_dirs
+    assert len(app.state.session_managers) == before_managers
+    assert not (root / "sessions").exists() or _session_dirs(root) == []
+
+
+def test_invalid_cookie_still_mints_a_new_session_id(isolated):
+    with TestClient(isolated["app"]) as client:
+        client.cookies.set("vv_session", "not-a-valid-session")
+        response = client.get("/api/workspaces")
+        assert response.status_code == 200
+        assert response.json() == {"workspaces": []}
+        issued = response.cookies.get("vv_session")
+        assert issued and api.SESSION_RE.fullmatch(issued)
+        assert issued != "not-a-valid-session"
+        assert not (isolated["root"] / "sessions" / issued).exists()

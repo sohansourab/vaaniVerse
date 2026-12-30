@@ -332,13 +332,17 @@ class WorkspaceManager:
     """
 
     def __init__(self, root: Path):
+        # Defer mkdir until the first write so a fresh session read cannot
+        # allocate workspaces/sessions/<id>/ on disk.
         self.root = Path(root).resolve()
-        self.root.mkdir(parents=True, exist_ok=True)
         self._guard = threading.RLock()
         self._locks: dict[str, threading.RLock] = {}
         self._cache: dict[str, WorkspaceState] = {}
         self._pending: dict[str, set[str]] = {}
         self.jobs: dict[str, dict] = {}
+
+    def _ensure_root(self) -> None:
+        self.root.mkdir(parents=True, exist_ok=True)
 
     def path(self, wid: str) -> Path:
         if not isinstance(wid, str) or not ID_RE.fullmatch(wid):
@@ -354,6 +358,7 @@ class WorkspaceManager:
             return self._locks.setdefault(wid, threading.RLock())
 
     def create(self, name: str) -> dict:
+        self._ensure_root()
         wid = uuid.uuid4().hex
         path = self.root / wid
         (path / "pdfs").mkdir(parents=True)
@@ -447,6 +452,8 @@ class WorkspaceManager:
             }
 
     def list_workspaces(self) -> list[dict]:
+        if not self.root.is_dir():
+            return []
         result = []
         for child in self.root.iterdir():
             if child.is_dir() and ID_RE.fullmatch(child.name) and (child / "workspace.json").is_file():
