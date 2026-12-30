@@ -388,6 +388,107 @@ def test_providers_and_key_privacy(env, monkeypatch, caplog):
             assert secret.encode() not in path.read_bytes()
 
 
+def test_list_and_ask_skip_pages_json(env, monkeypatch):
+    client, manager, root = env["client"], env["manager"], env["root"]
+    wid = workspace(client)
+    first, second = upload(
+        client, wid, ("alpha.pdf", pdf(ALPHA)), ("beta.pdf", pdf(BETA))
+    ).json()["documents"]
+
+    reads = []
+    original = ws.read_json
+
+    def tracking(path):
+        reads.append(path.name)
+        return original(path)
+
+    monkeypatch.setattr(ws, "read_json", tracking)
+    manager._cache.clear()
+
+    listed = client.get("/api/workspaces")
+    assert listed.status_code == 200, listed.text
+    assert listed.json()["workspaces"][0]["document_count"] == 2
+    assert "pages.json" not in reads
+    assert manager._cache[wid].pages_loaded is False
+
+    reads.clear()
+    docs = client.get(f"/api/workspaces/{wid}/documents")
+    assert docs.status_code == 200
+    assert {d["id"] for d in docs.json()["documents"]} == {first["id"], second["id"]}
+    assert "pages.json" not in reads
+
+    reads.clear()
+    asked = ask(client, wid, "What is the Alpha temple built with?")
+    assert asked.status_code == 200, asked.text
+    assert asked.json()["sources_used"]
+    assert "pages.json" not in reads
+    assert manager._cache[wid].pages_loaded is False
+
+    reads.clear()
+    page = client.get(
+        f"/api/workspaces/{wid}/documents/{first['id']}/pages/1",
+        params={"format": "text"},
+    )
+    assert page.status_code == 200, page.text
+    assert page.json()["text"] == ALPHA
+    assert page.json()["edit_text"]
+    assert "pages.json" in reads
+    assert manager._cache[wid].pages_loaded is True
+
+    manager._cache.clear()
+    reads.clear()
+    saved = client.patch(
+        f"/api/workspaces/{wid}/documents/{first['id']}/pages/1",
+        json={"text": "The Alpha temple now has a restored granite courtyard."},
+    )
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["text"] == "The Alpha temple now has a restored granite courtyard."
+    assert "pages.json" in reads
+
+    info = json.loads((root / wid / "workspace.json").read_text(encoding="utf-8"))
+    stored = json.loads(
+        (root / wid / "snapshots" / info["revision"] / "pages.json").read_text(encoding="utf-8")
+    )
+    assert stored[first["id"]][0]["raw_text"] == "The Alpha temple now has a restored granite courtyard."
+    assert stored[second["id"]][0]["text"] == BETA
+    assert stored[second["id"]][0]["raw_text"]
+
+
+def test_ingest_and_delete_after_list_keep_pages(env):
+    client, manager, root = env["client"], env["manager"], env["root"]
+    wid = workspace(client)
+    first = upload(client, wid, ("alpha.pdf", pdf(ALPHA))).json()["documents"][0]
+
+    manager._cache.clear()
+    assert client.get("/api/workspaces").status_code == 200
+    assert manager._cache[wid].pages_loaded is False
+
+    second = upload(client, wid, ("beta.pdf", pdf(BETA))).json()["documents"][0]
+    page = client.get(
+        f"/api/workspaces/{wid}/documents/{first['id']}/pages/1",
+        params={"format": "text"},
+    )
+    assert page.status_code == 200
+    assert page.json()["text"] == ALPHA
+
+    manager._cache.clear()
+    assert client.get("/api/workspaces").status_code == 200
+    deleted = client.delete(f"/api/workspaces/{wid}/documents/{second['id']}")
+    assert deleted.status_code == 200
+    remaining = client.get(
+        f"/api/workspaces/{wid}/documents/{first['id']}/pages/1",
+        params={"format": "text"},
+    )
+    assert remaining.status_code == 200
+    assert remaining.json()["text"] == ALPHA
+    info = json.loads((root / wid / "workspace.json").read_text(encoding="utf-8"))
+    stored = json.loads(
+        (root / wid / "snapshots" / info["revision"] / "pages.json").read_text(encoding="utf-8")
+    )
+    assert list(stored) == [first["id"]]
+    assert stored[first["id"]][0]["raw_text"]
+
+
 def test_no_relevant_results_and_auth(env, monkeypatch):
     client = env["client"]
     wid = workspace(client)

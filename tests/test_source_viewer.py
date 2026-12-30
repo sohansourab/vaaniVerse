@@ -120,7 +120,8 @@ def test_page_endpoints_enforce_workspace_isolation(env):
         assert client.get(f"{url}/1", params={"format": "text"}).status_code == 404
         assert client.patch(f"{url}/1", json={"text": CORRECTED}).status_code == 404
 
-    assert manager._load(b).pages[private["id"]][0]["text"] == GAMMA
+    state = manager._ensure_pages(b, manager._load(b))
+    assert state.pages[private["id"]][0]["text"] == GAMMA
 
     assert client.delete(f"/api/workspaces/{b}/documents/{private['id']}").status_code == 200
     assert client.get(f"{pages_url(b, private['id'])}/1").status_code == 404
@@ -186,10 +187,11 @@ def test_patch_reindexes_only_target_page_and_persists(env, monkeypatch):
     assert embedded == [(1, CORRECTED)]
 
     restarted = ws.WorkspaceManager(root)
-    state = restarted._load(a)
+    state = restarted._ensure_pages(a, restarted._load(a))
     records = state.index.catalog()
     assert state.pages[doc["id"]][0]["text"] == CORRECTED
     assert state.pages[doc["id"]][1]["text"] == BETA
+    assert state.pages[doc["id"]][0]["raw_text"] == CORRECTED
     assert all(r["text"] != ALPHA for r in records)
 
     after_vectors = state.index._store._index.reconstruct_n(0, state.index.total_vectors)
