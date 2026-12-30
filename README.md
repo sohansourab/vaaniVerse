@@ -1,4 +1,4 @@
-# VāṇiVerse
+# VāṇiVerse [vaaniverse](https://vaaniverse.tech)
 
 VāṇiVerse is an offline-first conversational RAG tool for **Telugu, Tenglish, and English** PDFs. It extracts text from digital and scanned documents and answers questions with citations to the original pages. Documents, search indexes, and language models run locally by default.
 
