@@ -322,6 +322,7 @@ class WorkspaceState:
     index: WorkspaceIndex
     documents: dict[str, dict] = field(default_factory=dict)
     pages: dict[str, list[dict]] = field(default_factory=dict)
+    pages_loaded: bool = False
 
 
 class WorkspaceManager:
@@ -384,13 +385,34 @@ class WorkspaceManager:
             snapshot = path / "snapshots" / revision
             index.load_from(snapshot)
             state.documents = {d["id"]: d for d in read_json(snapshot / "manifest.json")}
-            state.pages = read_json(snapshot / "pages.json")
+            # pages.json holds full page text and is loaded only when a page
+            # endpoint or a pages.json rewrite needs it.
             for record in index.catalog():
                 if record.get("workspace_id") != wid or record.get("doc_id") not in state.documents:
                     raise WorkspaceError(500, "Workspace index contains invalid document records.")
         self._cache[wid] = state
         # Remove leftovers from an interrupted process.
         self._cleanup(wid, state)
+        return state
+
+    def _ensure_pages(self, wid: str, state: WorkspaceState) -> WorkspaceState:
+        """Load pages.json into the cached workspace state if it is not already present."""
+        if state.pages_loaded:
+            return state
+        revision = state.info.get("revision")
+        if revision:
+            if not ID_RE.fullmatch(revision):
+                raise WorkspaceError(500, "Workspace metadata is invalid.")
+            pages_path = self.path(wid) / "snapshots" / revision / "pages.json"
+            if not pages_path.is_file():
+                raise WorkspaceError(500, "Workspace pages are missing.")
+            pages = read_json(pages_path)
+            if not isinstance(pages, dict):
+                raise WorkspaceError(500, "Workspace pages are invalid.")
+            state.pages = pages
+        else:
+            state.pages = {}
+        state.pages_loaded = True
         return state
 
     def _cleanup(self, wid: str, state: WorkspaceState) -> None:
@@ -430,7 +452,9 @@ class WorkspaceManager:
         except Exception:
             shutil.rmtree(snapshot, ignore_errors=True)
             raise
-        new_state = WorkspaceState(info=info, index=index, documents=documents, pages=pages)
+        new_state = WorkspaceState(
+            info=info, index=index, documents=documents, pages=pages, pages_loaded=True
+        )
         self._cache[wid] = new_state
         self._cleanup(wid, new_state)
         return new_state
@@ -691,6 +715,7 @@ class WorkspaceManager:
             duplicate = self._duplicate(state, file_hash)
             if duplicate:
                 return duplicate, True
+            self._ensure_pages(wid, state)
             index = state.index.clone()
             index._store.add(chunks, matrix)
             documents = {**state.documents, doc_id: document}
@@ -721,7 +746,7 @@ class WorkspaceManager:
 
     def list_pages(self, wid: str, doc_id: str) -> dict:
         with self.lock(wid):
-            state = self._load(wid)
+            state = self._ensure_pages(wid, self._load(wid))
             document = self._document(wid, state, doc_id)
             pages = [page_quality(p) for p in state.pages.get(doc_id, [])]
             return {
@@ -744,7 +769,7 @@ class WorkspaceManager:
         raw_image: bool = False,
     ):
         with self.lock(wid):
-            state = self._load(wid)
+            state = self._ensure_pages(wid, self._load(wid))
             document, page = self._page(wid, state, doc_id, page_num)
             result = {
                 "workspace_id": wid,
@@ -811,7 +836,7 @@ class WorkspaceManager:
 
     def update_page(self, wid: str, doc_id: str, page_num: int, text: str) -> dict:
         with self.lock(wid):
-            state = self._load(wid)
+            state = self._ensure_pages(wid, self._load(wid))
             document, original = self._page(wid, state, doc_id, page_num)
             document = dict(document)
             original = dict(original)
@@ -862,7 +887,7 @@ class WorkspaceManager:
             })
 
         with self.lock(wid):
-            state = self._load(wid)
+            state = self._ensure_pages(wid, self._load(wid))
             document, current = self._page(wid, state, doc_id, page_num)
             if current != original:
                 raise WorkspaceError(409, "This page changed while saving. Reload it and try again.")
@@ -919,7 +944,7 @@ class WorkspaceManager:
 
     def delete_document(self, wid: str, doc_id: str) -> dict:
         with self.lock(wid):
-            state = self._load(wid)
+            state = self._ensure_pages(wid, self._load(wid))
             if doc_id not in state.documents:
                 raise WorkspaceError(404, "Document not found.")
             index = state.index.select(lambda r: r.get("doc_id") != doc_id)
