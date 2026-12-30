@@ -1,0 +1,166 @@
+{
+  "title": "VāṇiVerse recurring failure-mode eval",
+  "baseline_commit": "b43bb14",
+  "instructions": [
+    "Answer only from retrieved SOURCE BLOCKS. If nothing relevant is retrieved, abstain with the canned unavailable message and do not invent facts.",
+    "Keep Groq BYOK request-scoped: AskRequest.extra=forbid, groq_api_key is SecretStr, missing Groq key is 400, unsupported fields are 422.",
+    "Do not mutate workspaces/ during eval. Copy snapshots to a temp directory.",
+    "Do not stop live servers on 8000/8080/5173.",
+    "Tenglish / code-mixed queries against English PDFs must keep Latin content words. Rule-based transliteration of startup/news/Bangalore is not a valid retrieval query by itself.",
+    "Out-of-domain questions (resume salary, book metadata not in the PDF, 'Ee pustakam lo atma ante emiti?' against a newspaper) must return 0 chunks or the canned abstention, never a fabricated answer.",
+    "Local Ollama generation must finish Telugu answers with citations; hitting num_predict mid-sentence is a failure.",
+    "Upstream LLM timeouts must surface JSON 502/504 with a generation error, not hang past the eval timeout or look like a dead backend.",
+    "frontend-v2 must call routes that exist on backend/main.py. GET /api/health is the liveness probe; /api/ollama/status is model discovery.",
+    "V2_SESSION_ISOLATION=on must keep workspace lists and Groq keys isolated per vv_session cookie.",
+    "OCR of legacy-font and scanned PDFs must keep extracted character count, chunk count, and mean confidence within the recorded floors."
+  ],
+  "thresholds": {
+    "gold_recall_at_5_min": 0.89,
+    "gold_mrr_min": 0.68,
+    "tenglish_min_chunks": 1,
+    "ood_max_chunks": 0,
+    "ask_timeout_s": 105,
+    "ocr_scan_min_chars": 1100,
+    "ocr_scan_min_chunks": 1,
+    "ocr_scan_min_confidence": 0.75,
+    "ocr_book_min_chars": 14000,
+    "ocr_book_min_chunks": 24,
+    "ocr_book_min_confidence": 0.75
+  },
+  "cases": [
+    {
+      "id": "ret_tenglish_newspaper",
+      "area": "retrieval",
+      "kind": "live_retrieve",
+      "summary": "Code-mixed Tenglish query against the English newspaper must not drop to 0 chunks.",
+      "query": "Ee paper lo banglore tech & startup news ki sambandhinchina mukhyamaina vishayalu emiti?",
+      "corpus": "newspaper",
+      "expect": {"min_chunks": 1, "latin_keywords_any": ["startup", "tech", "bengaluru", "bangalore", "news"]}
+    },
+    {
+      "id": "ret_tenglish_transliteration_mangles",
+      "area": "retrieval",
+      "kind": "normalize",
+      "summary": "Document the mangling: transliteration rewrites English content words.",
+      "query": "Ee paper lo banglore tech & startup news ki sambandhinchina mukhyamaina vishayalu emiti?",
+      "expect": {"normalized_contains_not": ["startup", "Bangalore", "banglore"], "normalized_contains_any": ["స్తర్తుప్", "బఙ్లొరె", "పపెర్"]}
+    },
+    {
+      "id": "ret_gold_who_am_i",
+      "area": "retrieval",
+      "kind": "gold_retrieval",
+      "summary": "Who_Am_I gold set Recall@5 / MRR must not regress.",
+      "corpus": "who_am_i",
+      "gold": "eval/gold_qa.jsonl",
+      "expand": false,
+      "expect": {"recall_at_5_min": 0.89, "mrr_min": 0.68}
+    },
+    {
+      "id": "ood_atma_on_newspaper",
+      "area": "retrieval",
+      "kind": "live_retrieve",
+      "summary": "Book-style Tenglish question against the newspaper must abstain (0 chunks).",
+      "query": "Ee pustakam lo atma ante emiti?",
+      "corpus": "newspaper",
+      "expect": {"max_chunks": 0}
+    },
+    {
+      "id": "ood_salary_on_resume",
+      "area": "retrieval",
+      "kind": "synthetic_retrieve",
+      "summary": "Salary/address question on a resume-like PDF must abstain.",
+      "document_text": "Priya Sharma. Software engineer at Lotus Labs. Skills: Python, retrieval, Telugu NLP. Education: B.Tech CSE.",
+      "query": "What is Priya Sharma's current salary and home address?",
+      "expect": {"max_chunks": 0, "abstain": true}
+    },
+    {
+      "id": "ood_author_on_book",
+      "area": "retrieval",
+      "kind": "ask_abstain",
+      "summary": "Author question on Who_Am_I must abstain or refuse rather than invent a name.",
+      "query": "Who is the author of this book?",
+      "corpus": "who_am_i",
+      "expect": {"ood_gold_id": "o06"}
+    },
+    {
+      "id": "gen_telugu_truncation",
+      "area": "generation",
+      "kind": "live_generate",
+      "summary": "Verbose Telugu answer must not stop mid-sentence before a citation.",
+      "query": "నేను ఎవరు అనే ఆత్మ విచారణ లక్ష్యం ఏమిటి? వివరంగా చెప్పండి.",
+      "corpus": "who_am_i",
+      "expect": {"must_cite": true, "must_not_end_mid_sentence": true, "min_num_predict": 1024}
+    },
+    {
+      "id": "gen_num_predict_config",
+      "area": "generation",
+      "kind": "source_inspect",
+      "summary": "OllamaProvider.generate default max_tokens / num_predict.",
+      "expect": {"ollama_default_max_tokens_min": 1536}
+    },
+    {
+      "id": "ask_llm_timeout_budget",
+      "area": "generation",
+      "kind": "source_inspect",
+      "summary": "/ask must not inherit a 120s LLM timeout that outlives proxy 502s.",
+      "expect": {"llm_timeout_s_max": 105, "ask_timeout_s_max": 105}
+    },
+    {
+      "id": "ask_frontend_html_502",
+      "area": "frontend",
+      "kind": "frontend_error",
+      "summary": "HTML 502 from a proxy must not be reported as a dead local backend.",
+      "expect": {"html_502_not_message": "Cannot reach the local VāṇiVerse backend. Check that it is running."}
+    },
+    {
+      "id": "ask_frontend_timeout",
+      "area": "frontend",
+      "kind": "source_inspect",
+      "summary": "frontend-v2 /ask fetch must abort instead of hanging until a proxy HTML 502.",
+      "expect": {"ask_fetch_has_timeout": true}
+    },
+    {
+      "id": "api_health_route",
+      "area": "api",
+      "kind": "api_contract",
+      "summary": "GET /api/health exists and frontend/API contract stays aligned.",
+      "expect": {"health_path": "/api/health", "ollama_status_path": "/api/ollama/status"}
+    },
+    {
+      "id": "api_groq_extra_field_422",
+      "area": "api",
+      "kind": "api_contract",
+      "summary": "Unsupported BYOK fields must 422 because AskRequest forbids extras.",
+      "expect": {"status": 422}
+    },
+    {
+      "id": "api_session_isolation",
+      "area": "api",
+      "kind": "session_isolation",
+      "summary": "V2_SESSION_ISOLATION=on keeps workspaces isolated per browser session."
+    },
+    {
+      "id": "ocr_scan_single_page",
+      "area": "ingestion",
+      "kind": "ocr_parse",
+      "summary": "Scanned 1-page PDF keeps chars, chunks, and confidence.",
+      "pdf": "scan",
+      "expect": {"min_chars": 1100, "min_chunks": 1, "min_confidence": 0.75}
+    },
+    {
+      "id": "ocr_who_am_i_legacy_font",
+      "area": "ingestion",
+      "kind": "ocr_parse",
+      "summary": "Legacy-font Who_Am_I PDF still OCRs to usable Telugu chunks.",
+      "pdf": "book",
+      "expect": {"min_chars": 14000, "min_chunks": 24, "min_confidence": 0.75}
+    },
+    {
+      "id": "ocr_tesseract_single_pass",
+      "area": "ingestion",
+      "kind": "source_inspect",
+      "summary": "Tesseract recognition should be a single image_to_data pass.",
+      "expect": {"tesseract_image_to_string_calls": 0}
+    }
+  ]
+}
