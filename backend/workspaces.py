@@ -204,20 +204,41 @@ class WorkspaceIndex(VectorStore):
         self._store._index = faiss.IndexFlatIP(EMBEDDING_DIM)
         self._bm25: BM25Index | None = None
 
-    def select(self, predicate) -> "WorkspaceIndex":
+    def _copy_kept(self, keep: list[int], records: list[dict]) -> "WorkspaceIndex":
+        """Build a mutation-safe index containing only the kept rows."""
         result = WorkspaceIndex(Path(self._store.index_path).parent)
-        records = self._store.catalog()
-        keep = [i for i, record in enumerate(records) if predicate(record)]
-        if keep:
-            vectors = self._store._index.reconstruct_n(0, self._store._index.ntotal)
-            result._store._index.add(
-                np.ascontiguousarray(vectors[keep], dtype=np.float32)
-            )
-            result._store._metadata = [dict(records[i]) for i in keep]
+        if not keep:
+            return result
+        index = self._store._index
+        if len(keep) == index.ntotal:
+            vectors = index.reconstruct_n(0, index.ntotal)
+        else:
+            # Reconstruct only rows that survive the filter.
+            vectors = np.empty((len(keep), index.d), dtype=np.float32)
+            for row, i in enumerate(keep):
+                index.reconstruct(int(i), vectors[row])
+        result._store._index.add(np.ascontiguousarray(vectors, dtype=np.float32))
+        result._store._metadata = [dict(records[i]) for i in keep]
         return result
 
+    def select(self, predicate) -> "WorkspaceIndex":
+        records = self._store.catalog()
+        keep = [i for i, record in enumerate(records) if predicate(record)]
+        if not keep:
+            return WorkspaceIndex(Path(self._store.index_path).parent)
+        # Common /ask path: every chunk is kept. query() does not rewrite FAISS
+        # vectors; sharing self also reuses a warm BM25 cache. Callers that
+        # mutate the result (upload clone, page edit, delete) must copy.
+        if (
+            len(keep) == len(records)
+            and len(records) == self._store._index.ntotal
+        ):
+            return self
+        return self._copy_kept(keep, records)
+
     def clone(self) -> "WorkspaceIndex":
-        return self.select(lambda _: True)
+        records = self._store.catalog()
+        return self._copy_kept(list(range(len(records))), records)
 
     def query(
         self,
@@ -875,6 +896,8 @@ class WorkspaceManager:
                 )
 
             index = state.index.select(lambda r: not is_target(r))
+            if index is state.index:
+                index = state.index.clone()
             if chunks:
                 matrix = np.ascontiguousarray(np.vstack(batches), dtype=np.float32)
                 index._store.add(chunks, matrix)
@@ -923,6 +946,8 @@ class WorkspaceManager:
             if doc_id not in state.documents:
                 raise WorkspaceError(404, "Document not found.")
             index = state.index.select(lambda r: r.get("doc_id") != doc_id)
+            if index is state.index:
+                index = state.index.clone()
             removed = state.index.total_vectors - index.total_vectors
             documents = {k: v for k, v in state.documents.items() if k != doc_id}
             pages = {k: v for k, v in state.pages.items() if k != doc_id}

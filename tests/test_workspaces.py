@@ -6,6 +6,7 @@ import json
 import os
 import time
 
+import faiss
 import numpy as np
 import pymupdf
 import pytest
@@ -13,8 +14,10 @@ from fastapi.testclient import TestClient
 
 import backend.main as api
 import backend.workspaces as ws
+from backend.workspaces import WorkspaceIndex
 from core import security
 from core.exceptions import LLMInferenceError
+from ingestion.chunker import TextChunk
 from ingestion.parser import parse_document
 from reasoning.generator import GroqProvider, OllamaProvider, ProviderOutput
 from retrieval.embeddings import EMBEDDING_DIM
@@ -406,3 +409,123 @@ def test_no_relevant_results_and_auth(env, monkeypatch):
     assert client.get(
         "/api/workspaces", headers={"X-API-Key": "server-test-key"}
     ).status_code == 200
+
+
+def _unit_rows(n: int, dim: int = EMBEDDING_DIM, seed: int = 7) -> np.ndarray:
+    rng = np.random.default_rng(seed)
+    matrix = rng.standard_normal((n, dim), dtype=np.float32)
+    matrix /= np.linalg.norm(matrix, axis=1, keepdims=True)
+    return np.ascontiguousarray(matrix, dtype=np.float32)
+
+
+def _filled_index(directory, n: int = 40, docs: int = 4) -> WorkspaceIndex:
+    index = WorkspaceIndex(directory)
+    vectors = _unit_rows(n)
+    chunks = [
+        TextChunk(
+            chunk_id=f"c{i}",
+            text=f"passage {i} about document {i % docs}",
+            token_len=6,
+            metadata={
+                "page_number": i + 1,
+                "doc_id": f"doc{i % docs}",
+                "workspace_id": "w" * 32,
+            },
+        )
+        for i in range(n)
+    ]
+    index._store.add(chunks, vectors)
+    return index
+
+
+def _reconstruct_all(index: WorkspaceIndex) -> np.ndarray:
+    ntotal = index._store._index.ntotal
+    if ntotal == 0:
+        return np.zeros((0, EMBEDDING_DIM), dtype=np.float32)
+    return np.ascontiguousarray(
+        index._store._index.reconstruct_n(0, ntotal), dtype=np.float32
+    )
+
+
+def _legacy_select(index: WorkspaceIndex, predicate) -> tuple[np.ndarray, list[dict]]:
+    records = index._store.catalog()
+    keep = [i for i, record in enumerate(records) if predicate(record)]
+    if not keep:
+        return np.zeros((0, EMBEDDING_DIM), dtype=np.float32), []
+    vectors = index._store._index.reconstruct_n(0, index._store._index.ntotal)
+    return (
+        np.ascontiguousarray(vectors[keep], dtype=np.float32),
+        [dict(records[i]) for i in keep],
+    )
+
+
+def _search_ids_scores(index: WorkspaceIndex, query: np.ndarray, k: int = 8):
+    query = np.ascontiguousarray(query.reshape(1, -1), dtype=np.float32)
+    scores, ids = index._store._index.search(query, min(k, index._store._index.ntotal))
+    return ids[0].tolist(), scores[0].tolist()
+
+
+def test_select_all_reuses_index_and_matches_legacy_search(tmp_path):
+    index = _filled_index(tmp_path, n=48)
+    selected = index.select(lambda _: True)
+    assert selected is index
+    legacy_vectors, legacy_meta = _legacy_select(index, lambda _: True)
+    np.testing.assert_array_equal(_reconstruct_all(selected), legacy_vectors)
+    assert [r["chunk_id"] for r in selected.catalog()] == [r["chunk_id"] for r in legacy_meta]
+    query = _unit_rows(1, seed=99)[0]
+    assert _search_ids_scores(selected, query) == _search_ids_scores(index, query)
+
+
+def test_select_subset_matches_legacy_reconstruct_path(tmp_path):
+    index = _filled_index(tmp_path, n=50, docs=5)
+    predicate = lambda record: record["doc_id"] in {"doc0", "doc2"}
+    selected = index.select(predicate)
+    assert selected is not index
+    legacy_vectors, legacy_meta = _legacy_select(index, predicate)
+    np.testing.assert_array_equal(_reconstruct_all(selected), legacy_vectors)
+    assert selected.catalog() == legacy_meta
+    query = _unit_rows(1, seed=123)[0]
+    selected_ids, selected_scores = _search_ids_scores(selected, query)
+    legacy = faiss.IndexFlatIP(EMBEDDING_DIM)
+    legacy.add(legacy_vectors)
+    scores, ids = legacy.search(
+        np.ascontiguousarray(query.reshape(1, -1), dtype=np.float32),
+        min(8, legacy.ntotal),
+    )
+    assert selected_ids == ids[0].tolist()
+    np.testing.assert_allclose(selected_scores, scores[0], rtol=0, atol=0)
+    kept_docs = {record["doc_id"] for record in selected.catalog()}
+    assert kept_docs == {"doc0", "doc2"}
+
+
+def test_select_empty_returns_empty_index(tmp_path):
+    index = _filled_index(tmp_path, n=12)
+    selected = index.select(lambda _: False)
+    assert selected is not index
+    assert selected.total_vectors == 0
+    assert selected.catalog() == []
+    assert index.total_vectors == 12
+
+
+def test_clone_is_independent_of_original(tmp_path):
+    index = _filled_index(tmp_path, n=16)
+    cloned = index.clone()
+    assert cloned is not index
+    np.testing.assert_array_equal(_reconstruct_all(cloned), _reconstruct_all(index))
+    assert cloned.catalog() == [dict(r) for r in index.catalog()]
+
+    extra = TextChunk(
+        chunk_id="extra",
+        text="cloned write",
+        token_len=2,
+        metadata={"page_number": 99, "doc_id": "doc-new", "workspace_id": "w" * 32},
+    )
+    cloned._store.add([extra], _unit_rows(1, seed=3))
+    cloned.catalog()[0]["text"] = "mutated clone metadata"
+    assert index.total_vectors == 16
+    assert cloned.total_vectors == 17
+    assert index.catalog()[0]["text"] != "mutated clone metadata"
+    query = _unit_rows(1, seed=5)[0]
+    assert _search_ids_scores(index, query)[0] != _search_ids_scores(cloned, query)[0] or (
+        index.total_vectors != cloned.total_vectors
+    )
